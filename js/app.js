@@ -621,13 +621,15 @@ window.visualViewport?.addEventListener('resize', fit); window.visualViewport?.a
 document.addEventListener('visibilitychange', wake); setInterval(wake, 60000);
 store.onOtherTab(async () => { await reload(); if (!sheets.length) render(); });
 
+history.scrollRestoration = 'manual'; // open at the current hour, not where the page was left
 try { await reload(); render(); toNow(); } catch (e) { console.error(e); $('#main').innerHTML = `<div class="wrap" style="padding:24px 16px"><h1 style="font:600 26px var(--serif)">Food Log can\u2019t save here</h1><p style="margin-top:8px">This browser isn\u2019t letting the page store data. If you\u2019re in a private window, open it in a normal one.</p><p class="muted small" style="margin-top:8px">${esc(e?.message)}</p></div>`; }
 loadDb();
 if ('serviceWorker' in navigator) {
   const had = !!navigator.serviceWorker.controller; let go = false;
   navigator.serviceWorker.register('sw.js').then((reg) => {
     const offer = (w) => { if (w && navigator.serviceWorker.controller) toast('A new version is ready.', { label: 'Update', run: () => { go = true; w.postMessage('skip'); } }); };
-    offer(reg.waiting); reg.addEventListener('updatefound', () => { const w = reg.installing; w?.addEventListener('statechange', () => { if (w.state === 'installed') offer(w); }); });
+    if (reg.waiting && had) { go = true; reg.waiting.postMessage('skip'); } // downloaded last time: apply it as the app opens
+    reg.addEventListener('updatefound', () => { const w = reg.installing; w?.addEventListener('statechange', () => { if (w.state === 'installed') offer(w); }); });
   }).catch((e) => console.warn('offline mode unavailable', e));
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && go) location.reload(); });
 }
