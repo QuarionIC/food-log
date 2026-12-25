@@ -230,4 +230,11 @@ export function mergeLogs(a, b) {
   out.kv = { ...b.kv, ...a.kv, done: { ...b.kv.done, ...a.kv.done }, favs: { ...b.kv.favs, ...a.kv.favs } };
   return out;
 }
+/** Merges what this device has with what the file holds. `clean` means everything here was already in the file, so the file's settings are the newer ones. */
+export function combine(mine, theirs, clean) {
+  const log = mergeLogs(mine, theirs); if (clean) log.kv = { ...theirs.kv };
+  const sorted = (o) => Object.entries(o ?? {}).sort(([a], [b]) => (a < b ? -1 : 1));
+  const print = (x) => JSON.stringify([...['entries', 'foods', 'meals'].map((k) => x[k].map((e) => `${e.id}@${e.mod ?? 0}`).sort()), sorted(x.kv), sorted(x.gone)]);
+  const p = print(log); return { log, inFile: p === print(theirs), here: p === print(mine) };
+}
 export { NUTRIENTS, N, NV, IDX, columnOf, padded };

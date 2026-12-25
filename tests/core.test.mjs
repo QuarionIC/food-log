@@ -167,3 +167,13 @@ test('combining two copies: newest wins, deletions stick, nothing is lost, and o
   assert.equal(ids(C.mergeLogs(state({ entries: [e('3', 200, 9)] }), a)), '1:1,2:5,3:9,4:1'); // brought back after being deleted
   const m = C.mergeLogs(a, b); assert.equal(ids(C.mergeLogs(m, b)), ids(m)); assert.equal(ids(C.mergeLogs(m, m)), ids(m));
 });
+
+test('combining with the log file: nothing is lost, newer versions win, and clean devices take the file\u2019s settings', () => {
+  const e = (id, mod, qty = 1) => ({ id, mod, qty }), side = (entries, kv = {}, gone = {}) => ({ entries, foods: [], meals: [], kv, gone });
+  const a = side([e('x', 5), e('y', 9, 2)], { goals: { fiber: { min: 35 } }, done: { '2026-12-24': true } }, { z: 7 }), f = side([e('y', 3), e('z', 6), e('w', 4)], { goals: { fiber: { min: 30 } } });
+  const dirty = C.combine(a, f, false); assert.deepEqual(dirty.log.entries.map((x) => [x.id, x.qty]).sort(), [['w', 1], ['x', 1], ['y', 2]]); assert.equal(dirty.log.kv.goals.fiber.min, 35); assert.equal(dirty.inFile, false); assert.equal(dirty.here, false);
+  const clean = C.combine(a, f, true); assert.equal(clean.log.kv.goals.fiber.min, 30); assert.equal(clean.log.kv.done, undefined); assert.equal(clean.log.entries.length, 3);
+  const same = C.combine(a, structuredClone(a), true); assert(same.inFile && same.here);
+  const goalsOnly = C.combine(a, { ...structuredClone(a), kv: {} }, false); assert.equal(goalsOnly.inFile, false, 'a changed goal alone still needs saving');
+  const empty = C.combine(side([]), f, true); assert(empty.inFile && !empty.here);
+});

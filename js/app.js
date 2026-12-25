@@ -2,6 +2,7 @@ import * as C from './core.js';
 import * as F from './foods.js';
 import { NUTRIENTS, NV, IDX, GROUP_ORDER, withNetCarbs, padded } from './nutrients.js';
 import * as store from './store.js';
+import { inHost, hostFile, call } from './host.js';
 
 /* ================= state ================= */
 const S = { entries: new Map(), foods: new Map(), meals: new Map(), kv: {}, day: C.dayOf(), sel: new Set(), mode: null, plate: [], usda: 'loading', add: null };
@@ -42,10 +43,13 @@ const failed = (e) => { console.error(e); toast(`Not saved. ${e?.name === 'Quota
 
 /* ================= saving ================= */
 // Kept on this device only; everything else in kv travels in the log file.
-const LOCAL = new Set(['plate', 'exportOpts', 'hideInstall', 'started', 'fdcKey', 'rev', 'savedRev', 'savedAt', 'handle', 'gone']);
-let lastMod = 0;
+const LOCAL = new Set(['plate', 'exportOpts', 'hideInstall', 'started', 'fdcKey', 'rev', 'savedRev', 'savedAt', 'handle', 'gone', 'autoSheet', 'noLive']);
+let lastMod = 0, line = Promise.resolve();
+/** Writes run one at a time, so combining with the file can never drop something logged at the same moment. */
+const locked = (fn) => { const p = line.then(fn); line = p.catch(() => {}); return p; };
 /** Every change goes through here. It is stamped, counted and written in one all-or-nothing step, and memory only follows the database. */
-async function commit({ entries = {}, foods = {}, meals = {}, kv: settings = {} }) {
+const commit = (what) => locked(() => commitNow(what));
+async function commitNow({ entries = {}, foods = {}, meals = {}, kv: settings = {} }) {
   const now = (lastMod = Math.max(Date.now(), lastMod + 1)), gone = { ...kv('gone', {}) }, parts = { entries, foods, meals };
   for (const x of Object.values(parts)) { x.put = (x.put ?? []).map((e) => ({ ...e, mod: now })); x.del ??= []; for (const id of x.del) gone[id] = now; for (const e of x.put) delete gone[e.id]; }
   const all = { ...settings, gone, rev: kv('rev', 0) + 1 };
@@ -59,48 +63,102 @@ async function change({ put = [], del = [] }, msg) {
   const undo = { put: [...put.map((e) => e.id), ...del].map((id) => S.entries.get(id)).filter(Boolean), del: put.map((e) => e.id).filter((id) => !S.entries.has(id)) };
   if (!(await commit({ entries: { put, del } }))) return false;
   render();
-  if (msg) toast(msg, { label: 'Undo', run: () => change(undo).then((ok) => ok && toast('Undone')) });
+  const act = { label: 'Undo', run: () => change(undo).then((ok) => ok && toast('Undone')) };
+  if (msg) toast(msg, act);
+  if (fileIo()) saving.then((ok) => { const t = $('#toast span'); if (ok && msg && t?.textContent === msg) t.textContent = `${msg}. Saved to ${inHost ? 'Files' : 'your file'}`; });
+  else if (sheetEachTime()) handOver().then((ok) => { if (msg) toast(ok ? `${msg}. Log file handed over` : msg, act); }, (e) => console.warn('the Save line stays up instead', e));
   return true;
 }
 async function setKv(k, v) {
   if (!LOCAL.has(k)) { const ok = await commit({ kv: { [k]: v } }); if (ok && !sheets.length) renderBar(); return ok; }
-  try { await store.write([{ store: 'kv', put: [{ id: k, v }] }]); S.kv[k] = v; return true; } catch (e) { failed(e); return false; }
+  return locked(async () => { try { await store.write([{ store: 'kv', put: [{ id: k, v }] }]); S.kv[k] = v; return true; } catch (e) { failed(e); return false; } });
 }
 
 /* ================= the log file in Files =================
-   iPhone browsers can't write to Files by themselves, so there it takes a tap and the share sheet.
-   Browsers that can keep a file open (Chrome, Edge) save to it after every change. */
-const FILE = 'food-log.json', canPick = 'showSaveFilePicker' in window;
+   Three ways to keep it there, best first:
+   - in Scriptable (inHost) and in browsers that can keep a file open (Chrome, Edge), it is written after every change with no taps;
+   - elsewhere on iPhone, Save to Files opens by itself after every change, because Safari only writes to Files through the share sheet;
+   - otherwise there is a Save button. */
+const FILE = 'food-log.json', canPick = !inHost && 'showSaveFilePicker' in window;
 const unsaved = () => Math.max(0, kv('rev', 0) - kv('savedRev', 0));
-const packed = () => C.packLog({ entries: [...S.entries.values()], foods: [...S.foods.values()], meals: [...S.meals.values()], kv: Object.fromEntries(Object.entries(S.kv).filter(([k]) => !LOCAL.has(k))), gone: kv('gone', {}) });
-async function markSaved(rev) { await setKv('savedRev', rev); await setKv('savedAt', Date.now()); if (!sheets.length) renderBar(); }
-let saving = null, again = false, fileState = 'ok';
-async function writeHandle(ask) {
-  const h = kv('handle'); if (!h) return false;
-  const mode = { mode: 'readwrite' }; let p = await h.queryPermission?.(mode) ?? 'granted'; if (p !== 'granted' && ask) p = await h.requestPermission(mode);
-  if (p !== 'granted') { fileState = 'locked'; return false; }
-  const rev = kv('rev', 0), w = await h.createWritable(); await w.write(packed()); await w.close(); fileState = 'ok'; await markSaved(rev); return true;
+const mine = () => ({ entries: [...S.entries.values()], foods: [...S.foods.values()], meals: [...S.meals.values()], kv: Object.fromEntries(Object.entries(S.kv).filter(([k]) => !LOCAL.has(k))), gone: kv('gone', {}) });
+const packed = () => C.packLog(mine());
+async function markSaved(rev) { await setKv('savedRev', Math.max(rev, kv('savedRev', 0))); await setKv('savedAt', Date.now()); if (!sheets.length) renderBar(); }
+
+const problem = (state, msg) => Object.assign(new Error(msg), { state });
+/** Reading at the instant something else replaces the file can fail, so try a few times before believing it. */
+async function contents(h) { for (let i = 0; ; i++) try { return await (await h.getFile()).text(); } catch (e) { if (i === 3) throw e.name === 'NotFoundError' ? problem('gone', 'That file is gone.') : e; await new Promise((r) => setTimeout(r, 150)); } }
+const pickedFile = {
+  seen: undefined,
+  async ask(p) { const h = kv('handle'), mode = { mode: 'readwrite' }; if ((await h.queryPermission?.(mode) ?? 'granted') !== 'granted' && !(p && (await h.requestPermission(mode)) === 'granted')) throw problem('locked', 'Your log file needs permission again.'); },
+  async read() { await this.ask(); return (this.seen = await contents(kv('handle'))) || null; },
+  async write(text) {
+    await this.ask(); const h = kv('handle'), now = await contents(h); if (now !== this.seen) { this.seen = now; return now || null; }
+    const w = await h.createWritable(); await w.write(text); await w.close(); this.seen = text; return true;
+  },
+};
+const fileIo = () => (inHost ? hostFile : kv('handle') ? pickedFile : null);
+
+/** Takes in a log file's contents. Newer versions win on either side, and nothing logged here is lost. */
+const absorb = (text, home = true) => locked(async () => {
+  const theirs = C.unpackLog(text), { log, inFile, here } = C.combine(mine(), theirs, !unsaved()), now = Date.now();
+  const rev = kv('rev', 0) + (home && inFile ? 0 : 1), local = { started: true, gone: log.gone, rev, ...(home && inFile ? { savedRev: rev, savedAt: now } : {}) };
+  await store.write([...(here ? [] : ['entries', 'foods', 'meals'].map((s) => ({ store: s, clear: true, put: log[s] }))), { store: 'kv', put: Object.entries({ ...log.kv, ...local }).map(([id, v]) => ({ id, v })) }]);
+  if (here) Object.assign(S.kv, log.kv, local); else await reload();
+  return { count: theirs.entries.length, inFile, here };
+});
+let saving = Promise.resolve(false), busy = false, again = false, opened = false, fileState = 'ok', fileError = '', greeted = false;
+/** Brings the file and this device into step: reads the file first, takes in anything new, then writes. A file that can't be read is never overwritten. */
+async function step(io) {
+  let text = opened ? undefined : await io.read();
+  for (let i = 0; i < 6; i++) {
+    if (typeof text === 'string') { let got; try { got = await absorb(text); } catch (e) { throw problem('damaged', `${FILE} in Files can\u2019t be read, so it was left alone. Rename it, then try again. (${e.message})`); } if (!got.here) refresh(); }
+    opened = true;
+    if (!unsaved() && text !== null) return;
+    const rev = kv('rev', 0); text = await io.write(packed());
+    if (text === true) return markSaved(rev);
+  }
+  throw problem('failed', 'Something else keeps changing the log file.');
 }
+/** Saves to the file if there is one that can be written without a tap. Resolves to true once the file holds everything. */
 function autosave() {
-  if (!kv('handle')) return; if (saving) { again = true; return; }
-  saving = writeHandle(false).catch((e) => { console.error(e); fileState = 'failed'; }).finally(() => { saving = null; if (!sheets.length) renderBar(); if (again) { again = false; autosave(); } });
+  const io = fileIo(); if (!io) return (saving = Promise.resolve(false));
+  if (busy) { again = true; return saving; }
+  busy = true;
+  return (saving = (async () => {
+    try { do { again = false; await step(io); } while (again); const first = fileState !== 'ok' || !greeted; greeted = true; fileState = 'ok'; fileError = ''; if (inHost && first && !S.entries.size) { refresh(); if (!sheets.length) toNow(); } return true; }
+    catch (e) { console.error(e); fileState = e.state ?? 'failed'; fileError = e.message; opened = false; return false; }
+    finally { busy = false; if (!sheets.length) renderBar(); }
+  })());
 }
+const recheck = () => { opened = false; return autosave(); };
+
+/** Through the share sheet. Resolves to true if it was handed to something. */
+async function handOver() {
+  const rev = kv('rev', 0), file = new File([packed()], FILE, { type: 'application/json' });
+  if (!navigator.canShare?.({ files: [file] })) return null;
+  try { await navigator.share({ files: [file] }); } catch (e) { if (e?.name === 'AbortError') return false; throw e; }
+  await markSaved(rev); return true;
+}
+const sheetEachTime = () => isIos && !inHost && !canPick && !!navigator.canShare && kv('autoSheet', true);
 async function saveFile() {
-  const rev = kv('rev', 0);
   try {
-    if (canPick) { if (!kv('handle')) { const h = await window.showSaveFilePicker({ suggestedName: FILE, types: [{ description: 'Food log', accept: { 'application/json': ['.json'] } }] }); await setKv('handle', h); } if (await writeHandle(true)) toast('Saved. This file now updates after every change.'); renderBar(); return; }
-    const text = packed(), file = new File([text], FILE, { type: 'application/json' });
-    if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file] }); await markSaved(rev); toast('Log file handed over'); } else { download(FILE, text, 'application/json'); await markSaved(rev); toast(`Downloaded ${FILE}`); }
+    if (canPick && !kv('handle')) { const h = await window.showSaveFilePicker({ suggestedName: FILE, types: [{ description: 'Food log', accept: { 'application/json': ['.json'] } }] }); await setKv('handle', h); }
+    if (fileIo()) {
+      if (!inHost) await pickedFile.ask(true).catch(() => {}); // a permission question needs this tap
+      const ok = await recheck(); const drop = !ok && !inHost && ['damaged', 'gone'].includes(fileState); if (drop) { await setKv('handle', null); fileState = 'ok'; }
+      toast(ok ? (inHost ? 'Everything is in Files.' : 'Saved. This file updates after every change.') : `${fileError}${drop ? ' Tap Save to choose another.' : ''}`); return renderBar();
+    }
+    const done = await handOver(), rev = kv('rev', 0);
+    if (done) toast('Log file handed over'); else if (done === null) { download(FILE, packed(), 'application/json'); await markSaved(rev); toast(`Downloaded ${FILE}`); }
   } catch (e) { if (e?.name !== 'AbortError') { console.error(e); toast('That didn\u2019t save. Try again.'); } }
 }
 /** Opens a log file and combines it with what is on this device; nothing newer is overwritten. */
 async function openFile(file, handle) {
   try {
-    const theirs = C.unpackLog(await file.text()), mine = { entries: [...S.entries.values()], foods: [...S.foods.values()], meals: [...S.meals.values()], kv: Object.fromEntries(Object.entries(S.kv).filter(([k]) => !LOCAL.has(k))), gone: kv('gone', {}) };
-    const m = C.mergeLogs(mine, theirs), key = (x) => [...x.entries, ...x.foods, ...x.meals].map((e) => `${e.id}@${e.mod ?? 0}`).sort().join(), same = key(m) === key(theirs), rev = kv('rev', 0) + 1;
-    const local = { ...(handle ? { handle } : {}), started: true, gone: m.gone, rev, savedRev: same ? rev : rev - 1, ...(same ? { savedAt: Date.now() } : {}) };
-    await store.write([...['entries', 'foods', 'meals'].map((s) => ({ store: s, clear: true, put: m[s] })), { store: 'kv', put: Object.entries({ ...m.kv, ...local }).map(([id, v]) => ({ id, v })) }]);
-    await reload(); closeAll(); render(); toast(`Opened ${plural(theirs.entries.length, 'food')}${same ? '' : ', combined with what was already here'}`); if (!same) autosave();
+    const text = await file.text(), got = await absorb(text, !inHost);
+    if (handle) { await setKv('handle', handle); opened = false; }
+    closeAll(); render(); toast(`Opened ${plural(got.count, 'food')}${got.here || got.inFile ? '' : ', combined with what was already here'}`); autosave();
   } catch (e) { console.error(e); toast(e.message); }
 }
 async function pickFile() {
@@ -156,8 +214,9 @@ function tile(e) {
 }
 function notes(list) {
   const out = [];
-  if (isIos && !standalone && !kv('hideInstall')) out.push(`<div class="note"><span><strong>Add this to your Home Screen first.</strong> In Safari, tap Share, then Add to Home Screen, and open it from there. Until then Safari can clear what you log after 7 days without a visit, and the Home Screen app starts with its own copy.</span><span><button class="btn" data-a="hideInstall">Hide this</button></span></div>`);
-  if (!S.entries.size && !kv('started')) out.push(`<div class="note"><span><strong>Your log is a file you keep.</strong> ${canPick ? 'Choose where it lives and it updates after every change.' : 'After you log something, tap Save at the bottom and choose Save to Files. Save over the same file each time.'}</span><span class="row" style="flex-wrap:wrap"><button class="btn" data-a="openLog">Open my log file</button><button class="btn" data-a="startNew">Start a new one</button></span></div>`);
+  if (isIos && !standalone && !inHost && !kv('hideInstall')) out.push(`<div class="note"><span><strong>Add this to your Home Screen first.</strong> In Safari, tap Share, then Add to Home Screen, and open it from there. Until then Safari can clear what you log after 7 days without a visit, and the Home Screen app starts with its own copy.</span><span><button class="btn" data-a="hideInstall">Hide this</button></span></div>`);
+  if (!inHost && !S.entries.size && !kv('started')) out.push(`<div class="note"><span><strong>Your log is a file you keep.</strong> ${canPick ? 'Choose where it lives and it updates after every change.' : sheetEachTime() ? 'Each time you log something, choose Save to Files and save over the same file. Or set it up once to save with no taps.' : 'After you log something, tap Save at the bottom. Save over the same file each time.'}</span><span class="row" style="flex-wrap:wrap"><button class="btn" data-a="openLog">Open my log file</button><button class="btn" data-a="startNew">Start a new one</button>${sheetEachTime() ? '<button class="btn" data-a="noTaps">Save with no taps</button>' : ''}</span></div>`);
+  if (inHost && !S.entries.size && opened && fileState === 'ok') out.push(`<div class="note"><span><strong>This log saves itself.</strong> Every change goes straight to Files, in iCloud Drive, Scriptable, Food Log. If you were already logging in Safari, save that log to Files and open it here once.</span><span><button class="btn" data-a="openLog">Open my earlier log</button></span></div>`);
   if (S.usda === 'failed') out.push(`<div class="note"><span>The food database didn\u2019t load. Your log is fine.</span><span><button class="btn" data-a="retryDb">Try again</button></span></div>`);
   return out.join('');
 }
@@ -175,8 +234,8 @@ function renderBar() {
     html = `<div class="selhead"><span class="num small">${sum}</span><button class="btn text" data-a="clear">Done</button></div><div class="acts">${b('copy', 'Copy', 'primary')}${b('move', 'Move')}${b('time', 'Change time')}${b('viewSel', 'Nutrients')}${b('saveMeal', 'Save as meal')}${b('remove', 'Delete', 'danger')}</div>`;
   } else {
     const p = S.plate.length;
-    const u = unsaved(), h = kv('handle');
-    html = `${u && (!h || fileState !== 'ok') ? `<button class="fileline" data-a="saveFile"><span>${h ? (fileState === 'locked' ? 'Your log file needs permission again' : 'Your log file didn\u2019t update') : `${plural(u, 'change')} not in Files yet`}</span><b>${h ? 'Reconnect' : 'Save'}</b></button>` : ''}<div class="find"><button class="s" data-a="add">${ic('search')}<span>${p ? `${plural(p, 'food')} waiting on your plate` : 'Search for a food'}</span></button><button class="ic" data-a="scan" aria-label="Scan a barcode">${ic('scan')}</button><button class="ic" data-a="quick" aria-label="Quick add">${ic('bolt')}</button></div>`;
+    const u = unsaved(), io = fileIo(), why = { locked: 'Your log file needs permission again', damaged: 'Your log file can\u2019t be read', gone: 'Your log file is gone' }[fileState] ?? (u ? `${plural(u, 'change')} not in ${inHost ? 'Files' : 'your file'} yet` : 'Your log file didn\u2019t open');
+    html = `${(io ? fileState !== 'ok' : u) ? `<button class="fileline" data-a="saveFile"><span>${io ? why : `${plural(u, 'change')} not in Files yet`}</span><b>${io ? (inHost ? 'Try again' : 'Reconnect') : 'Save'}</b></button>` : ''}<div class="find"><button class="s" data-a="add">${ic('search')}<span>${p ? `${plural(p, 'food')} waiting on your plate` : 'Search for a food'}</span></button><button class="ic" data-a="scan" aria-label="Scan a barcode">${ic('scan')}</button><button class="ic" data-a="quick" aria-label="Quick add">${ic('bolt')}</button></div>`;
   }
   $('#bar').innerHTML = `<div class="wrap">${html}</div>`;
   if (!sheets.length) liftToast();
@@ -199,10 +258,13 @@ function closeSheet(s = sheets.at(-1)) {
   const i = sheets.indexOf(s); if (i < 0) return;
   for (const x of sheets.splice(i).reverse()) { x.el.remove(); x.onClose?.(); }
   (sheets.at(-1)?.el ?? $('#main')).inert = false;
-  if (!sheets.length) document.body.style.overflow = '';
+  if (!sheets.length) { document.body.style.overflow = ''; if (stale) refresh(); }
   if (s.from?.isConnected) s.from.focus({ preventScroll: true });
   liftToast();
 }
+let stale = false;
+/** Redraws now, or as soon as the open panel closes. */
+const refresh = () => { if (sheets.length) stale = true; else { stale = false; render(); } };
 const closeAll = () => { if (sheets.length) closeSheet(sheets[0]); };
 
 /* ---------- items (a food with an amount) ---------- */
@@ -383,11 +445,34 @@ export function fullCode(code, format) {
   const d = String(code).replace(/\D/g, ''); if (!(d.length === 8 && /upc_?e/i.test(String(format)))) return d;
   const [n, a, b, c, e, f, x, k] = d; const m = x <= '2' ? `${a}${b}${x}0000${c}${e}${f}` : x === '3' ? `${a}${b}${c}00000${e}${f}` : x === '4' ? `${a}${b}${c}${e}00000${f}` : `${a}${b}${c}${e}${f}0000${x}`; return n + m + k;
 }
+/** Gives back a function that looks for a barcode in a canvas. */
+async function barcodeReader() {
+  if ('BarcodeDetector' in window && (await window.BarcodeDetector.getSupportedFormats().catch(() => [])).includes('ean_13')) {
+    const det = new window.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'] });
+    return async (cv) => { const [r] = await det.detect(cv).catch(() => []); return r ? fullCode(r.rawValue, r.format) : null; };
+  }
+  const Z = await loadZxing(), core = new Z.MultiFormatReader();
+  core.setHints(new Map([[Z.DecodeHintType.POSSIBLE_FORMATS, [Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.EAN_8, Z.BarcodeFormat.UPC_A, Z.BarcodeFormat.UPC_E]], [Z.DecodeHintType.TRY_HARDER, true]]));
+  return async (cv) => { try { const r = core.decodeWithState(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(cv)))); return fullCode(r.getText(), Z.BarcodeFormat[r.getBarcodeFormat()]); } catch { return null; } finally { core.reset(); } };
+}
+/** Reads a barcode from a photo, trying a few sizes and a closer crop, because phone photos are large and the code is often small in them. */
+async function barcodeInPhoto(file) {
+  const img = new Image(), url = URL.createObjectURL(file); img.src = url;
+  try {
+    await img.decode(); const read = await barcodeReader(), cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true }), W = img.naturalWidth, H = img.naturalHeight;
+    for (const [part, size] of [[1, 1200], [1, 2000], [0.6, 1200], [1, 700], [0.35, 1200]]) for (const turn of [0, 1]) {
+      const w = W * part, h = H * part, k = Math.min(1, size / Math.max(w, h)), dw = Math.round(w * k), dh = Math.round(h * k);
+      cv.width = turn ? dh : dw; cv.height = turn ? dw : dh; cx.setTransform(1, 0, 0, 1, 0, 0); if (turn) cx.setTransform(0, 1, -1, 0, dh, 0);
+      cx.drawImage(img, (W - w) / 2, (H - h) / 2, w, h, 0, 0, dw, dh); const code = await read(cv); if (code) return code;
+    }
+    return null;
+  } finally { URL.revokeObjectURL(url); }
+}
 function openScan() {
   if (!S.add) openAdd({ tab: 'search' }); document.activeElement?.blur();
-  let stream = null, timer = null, done = false, reader = null;
-  const stop = () => { done = true; clearInterval(timer); reader?.reset?.(); stream?.getTracks().forEach((t) => t.stop()); };
-  const s = sheet({ title: 'Scan a barcode', onClose: stop, body: `<video id="cam" playsinline muted></video><p class="muted small" id="scan-msg" role="status">Starting the camera\u2026</p><div class="row"><input id="code" class="grow" inputmode="numeric" placeholder="Or type the number" aria-label="Barcode number" autocomplete="off"><button class="btn" data-x="find">Look up</button></div>` });
+  let stream = null, timer = null, done = false;
+  const stop = () => { done = true; clearInterval(timer); stream?.getTracks().forEach((t) => t.stop()); };
+  const s = sheet({ title: 'Scan a barcode', onClose: stop, body: `<video id="cam" playsinline muted></video><p class="muted small" id="scan-msg" role="status">Starting the camera\u2026</p><label class="btn primary" id="shot" style="position:relative;text-align:center" hidden>Take a photo of the barcode<input type="file" accept="image/*" capture="environment" style="position:absolute;inset:0;opacity:0;min-height:0;padding:0"></label><div class="row"><input id="code" class="grow" inputmode="numeric" placeholder="Or type the number" aria-label="Barcode number" autocomplete="off"><button class="btn" data-x="find">Look up</button></div>` });
   const msg = (t) => { const m = $('#scan-msg', s.el); if (m) m.textContent = t; };
   const found = async (code) => {
     if (done || !code) return; done = true; clearInterval(timer); msg(`Looking up ${code}\u2026`);
@@ -398,25 +483,29 @@ function openScan() {
     } catch (e) { done = false; msg(onlineError(e)); }
   };
   s.el.addEventListener('click', (ev) => { if (ev.target.closest('[data-x=find]')) { const c = $('#code', s.el).value.replace(/\D/g, ''); if (c.length < 8) msg('A barcode has 8 to 14 digits.'); else { done = false; found(c); } } });
+  const byPhoto = (why) => { stop(); done = false; $('#cam', s.el).hidden = true; $('#shot', s.el).hidden = false; msg(why); };
+  $('#shot input', s.el).onchange = async (ev) => {
+    const f = ev.target.files[0]; ev.target.value = ''; if (!f) return; msg('Reading the barcode\u2026');
+    const code = await barcodeInPhoto(f).catch((e) => { console.error(e); return null; }); if (!sheets.includes(s)) return;
+    if (code) { done = false; found(code); } else msg('No barcode found in that photo. Fill more of the frame with it, or type the number.');
+  };
   (async () => {
     try {
+      if (kv('noLive')) return byPhoto('Take a photo of the barcode, or type the number.');
       if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error(), { name: 'NotFoundError' });
       stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } } });
       if (!sheets.includes(s)) { stop(); return; }
-      const v = $('#cam', s.el); v.srcObject = stream; await v.play(); msg('Point the camera at the barcode.');
-      const formats = ['ean_13', 'ean_8', 'upc_a', 'upc_e'];
-      if ('BarcodeDetector' in window && (await window.BarcodeDetector.getSupportedFormats().catch(() => [])).includes('ean_13')) {
-        const det = new window.BarcodeDetector({ formats }); timer = setInterval(async () => { if (done) return; const [r] = await det.detect(v).catch(() => []); if (r) found(fullCode(r.rawValue, r.format)); }, 200);
-      } else {
-        const Z = await loadZxing(); if (!sheets.includes(s)) return;
-        const hints = new Map([[Z.DecodeHintType.POSSIBLE_FORMATS, [Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.EAN_8, Z.BarcodeFormat.UPC_A, Z.BarcodeFormat.UPC_E]], [Z.DecodeHintType.TRY_HARDER, true]]);
-        const core = new Z.MultiFormatReader(); core.setHints(hints); const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
-        timer = setInterval(() => {
-          if (done || !v.videoWidth) return; cv.width = v.videoWidth; cv.height = v.videoHeight; cx.drawImage(v, 0, 0);
-          try { const r = core.decodeWithState(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(cv)))); found(fullCode(r.getText(), Z.BarcodeFormat[r.getBarcodeFormat()])); } catch { /* no barcode in this frame */ } finally { core.reset(); }
-        }, 220);
-      }
-    } catch (e) { msg(e?.name === 'NotAllowedError' ? 'Camera access is off for this site. You can type the number instead.' : 'The camera isn\u2019t available. You can type the number instead.'); }
+      const v = $('#cam', s.el); v.srcObject = stream;
+      // Some apps only play video full screen, which would cover this page. Use photos there from now on.
+      v.addEventListener('webkitbeginfullscreen', () => { v.webkitExitFullscreen?.(); setKv('noLive', true); byPhoto('Take a photo of the barcode, or type the number.'); });
+      await v.play(); if (done) return; msg('Point the camera at the barcode.');
+      const read = await barcodeReader(); if (!sheets.includes(s) || done) return;
+      const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true }); let looking = false;
+      timer = setInterval(async () => {
+        if (done || looking || !v.videoWidth) return; looking = true; cv.width = v.videoWidth; cv.height = v.videoHeight; cx.drawImage(v, 0, 0);
+        const code = await read(cv); looking = false; if (code) found(code);
+      }, 200);
+    } catch (e) { if (sheets.includes(s)) byPhoto(`${e?.name === 'NotAllowedError' ? 'Camera access is off for this site' : 'The live camera isn\u2019t available'}. Take a photo of the barcode, or type the number.`); }
   })();
 }
 
@@ -487,8 +576,8 @@ function openExport() {
       <div class="list"><div class="opt"><span class="grow">${own ? 'Layout copied from your Cronometer account' : 'Match my own Cronometer file'}<small>${own ? `${[own.daily && `Daily Nutrition: ${own.daily.length} columns`, own.servings && `Food & Recipe Entries: ${own.servings.length} columns`].filter(Boolean).map(esc).join('. ')}. Dates look like ${esc(C.fmtDate('2026-09-04', own.date))}.` : 'Your account\u2019s settings change the columns, dates and meal names. Pick a file you exported from cronometer.com and this app copies its layout exactly. Only the layout is read.'}</small>${learned ? `<small class="ok">${esc(learned)}</small>` : ''}<span class="row" style="flex-wrap:wrap;margin-top:8px"><label class="btn" style="position:relative">${own ? 'Choose another file' : 'Choose files'}<input type="file" id="own" accept=".csv,text/csv,text/plain" multiple style="position:absolute;inset:0;opacity:0;min-height:0;padding:0"></label>${own ? '<button class="btn text" data-x="std">Use the standard layout</button>' : ''}</span></span></div></div>
       ${bad.length ? `<p class="err" role="alert">The files don\u2019t match your log, so they weren\u2019t made. ${esc(bad.slice(0, 3).join('; '))}</p>` : es.length ? `<p class="ok">Checked: every row and total in ${files.length === 1 ? 'this file matches' : 'these files matches'} your log.</p>` : '<p class="muted">There\u2019s nothing logged in these dates.</p>'}
       ${ready ? files.map(([n, x]) => `<details><summary>Preview ${n}</summary><pre>${esc(x.split('\n').slice(0, 6).join('\n'))}</pre></details>`).join('') : ''}`;
-    const fs = files.map(([n, x]) => new File([x], n, { type: 'text/csv' })), can = navigator.canShare?.({ files: fs });
-    s.foot.hidden = false; s.foot.innerHTML = `<button class="btn${can ? '' : ' primary'}" data-x="down" ${ready ? '' : 'disabled'}>Download</button>${can ? `<button class="btn primary" data-x="share" ${ready ? '' : 'disabled'}>Share ${files.length === 1 ? 'file' : 'files'}</button>` : ''}`;
+    const fs = files.map(([n, x]) => new File([x], n, { type: 'text/csv' })), can = inHost || navigator.canShare?.({ files: fs });
+    s.foot.hidden = false; s.foot.innerHTML = `<button class="btn${can ? '' : ' primary'}" data-x="down" ${ready ? '' : 'disabled'}>${inHost ? 'Save to Files' : 'Download'}</button>${can ? `<button class="btn primary" data-x="share" ${ready ? '' : 'disabled'}>Share ${files.length === 1 ? 'file' : 'files'}</button>` : ''}`;
   };
   draw();
   const keep = () => setKv('exportOpts', { preset: o.preset, daily: o.daily, servings: o.servings, nutrients: o.nutrients, groups: o.groups, ...(o.preset === 'custom' ? { from: o.from, to: o.to } : {}) });
@@ -508,6 +597,7 @@ function openExport() {
     const p = ev.target.closest('[data-p]')?.dataset.p, x = ev.target.closest('[data-x]')?.dataset.x;
     if (p) { o.preset = p; draw(); keep(); }
     if (x === 'std') commit({ kv: { layout: null } }).then((ok) => { if (ok) { learned = ''; draw(); } });
+    if (inHost && (x === 'down' || x === 'share')) { try { await call('export', { files, share: x === 'share' }); toast(`${files.map((f) => f[0]).join(' and ')} ${files.length === 1 ? 'is' : 'are'} in Files, next to your log`); } catch (e) { toast(`Not exported. ${e.message}`); } return; }
     if (x === 'down') { for (const [n, d] of files) download(n, d, 'text/csv'); toast(`Downloaded ${files.map((f) => f[0]).join(' and ')}`); }
     if (x === 'share') shareFiles(files, 'text/csv', `Food log, ${fmtDay(o.from, { month: 'short', day: 'numeric' })} \u2013 ${fmtDay(o.to, { month: 'short', day: 'numeric', year: 'numeric' })}`);
   });
@@ -530,7 +620,8 @@ function openGoals() {
 }
 function openSettings() {
   const b = bounds().map((x) => [...x]), at = kv('savedAt');
-  const s = sheet({ title: 'Settings', full: true, body: `<p class="sec">Your log file</p><p class="muted small">${canPick ? (kv('handle') ? `Saving to ${esc(kv('handle').name)} after every change.` : 'Choose a file and it updates after every change.') : 'iPhone doesn\u2019t let a web app write to Files on its own, so saving takes a tap: choose Save to Files, pick the same folder, and Replace. The app keeps a working copy in between.'}${at ? ` Last saved ${esc(new Date(at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}${unsaved() ? `, ${plural(unsaved(), 'change')} since` : ''}.` : ''}</p><div class="row" style="flex-wrap:wrap"><button class="btn primary" data-a="saveFile">${canPick && kv('handle') ? 'Save now' : 'Save to Files'}</button><button class="btn" data-a="openLog">Open a log file</button></div>
+  const s = sheet({ title: 'Settings', full: true, body: `<p class="sec">Your log file</p><p class="muted small">${inHost ? 'Every change is written to Files right away: iCloud Drive, Scriptable, Food Log, food-log.json.' : canPick ? (kv('handle') ? `Saving to ${esc(kv('handle').name)} after every change.` : 'Choose a file and it updates after every change.') : isIos ? 'Safari can only write to Files through the share sheet: choose Save to Files, pick the same folder, and Replace. To skip those taps, set up saving with no taps.' : 'This browser can\u2019t keep a file open, so save a fresh copy when you\u2019re done.'}${at ? ` Last saved ${esc(new Date(at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}${unsaved() ? `, ${plural(unsaved(), 'change')} since` : ''}.` : ''}</p><div class="row" style="flex-wrap:wrap">${isIos && !inHost ? '<button class="btn primary" data-a="noTaps">Save with no taps</button>' : ''}<button class="btn${isIos && !inHost ? '' : ' primary'}" data-a="saveFile">${fileIo() ? 'Check it now' : 'Save to Files'}</button><button class="btn" data-a="openLog">Open a log file</button></div>
+    ${isIos && !inHost && !canPick ? `<div class="list"><label class="opt"><input type="checkbox" data-s="autoSheet" ${kv('autoSheet', true) ? 'checked' : ''}><span>Open Save to Files after every change<small>Off leaves a Save line at the bottom instead.</small></span></label></div>` : ''}
     <p class="sec">Meals in the export</p><p class="muted small">Cronometer files every food under a meal. These times decide which one, and you can override any single food. Use the same names as your Cronometer account.</p><label class="f">Meal names, in order<input id="mealnames" autocomplete="off" value="${esc(mealNames().slice(1).join(', '))}"></label><div style="display:grid;gap:8px">${b.map(([t, g], i) => `<div class="two"><input type="time" data-b="${i}" aria-label="Starts at" value="${C.time24(t)}"><select data-bg="${i}" aria-label="Meal">${[...new Set([...mealNames().slice(1), g])].map((m) => `<option ${m === g ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select></div>`).join('')}</div>
     <div class="list"><label class="opt"><input type="checkbox" data-s="allHours" ${kv('allHours') ? 'checked' : ''}><span>Show all 24 hours<small>Off shows 6 AM to 10 PM plus any hour with food.</small></span></label></div>
     <p class="sec">Brand lookup key</p><label class="f">USDA FoodData Central API key (optional)<input id="fdc" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(kv('fdcKey', ''))}"></label><p class="muted small">Brand search works without a key, with a small hourly limit. A free key from fdc.nal.usda.gov raises it. It stays on this device.</p>
@@ -550,9 +641,22 @@ function openSettings() {
     if (el.id === 'fdc') { await setKv('fdcKey', el.value.trim()); toast('Saved'); }
   });
 }
+/** Setting up scriptable/food-log.js, which writes to Files by itself. */
+async function openNoTaps() {
+  const s = sheet({ title: 'Save with no taps', full: true, body: `<p>Safari can\u2019t write to Files by itself, but the free app Scriptable can. It opens this same food log and writes <b>food-log.json</b> to Files after every change.</p>
+    <ol class="steps"><li><span>Install Scriptable.</span><a class="btn" href="https://apps.apple.com/app/id1405459188">Open the App Store</a></li>
+    <li><span>Copy the script.</span><button class="btn" data-x="copy" disabled>Copy the script</button></li>
+    <li><span>In Scriptable, tap +, paste, and rename the script to Food Log. Then tap Run.</span><a class="btn" href="scriptable:///">Open Scriptable</a></li>
+    <li><span>Open that script\u2019s settings, tap Add to Home Screen, and turn on Open When Run. Use that icon from now on.</span></li>
+    ${S.entries.size ? '<li><span>Bring over what you\u2019ve logged here: save it to Files, then tap Open my earlier log in the new one.</span><button class="btn" data-a="saveFile">Save to Files</button></li>' : ''}</ol>
+    <p class="muted small">Your log ends up in Files under iCloud Drive, Scriptable, Food Log. It needs a connection to open; this Safari version also works offline.</p>` });
+  const b = $('[data-x=copy]', s.el); let text = '';
+  try { const r = await fetch('scriptable/food-log.js'); if (!r.ok) throw new Error(r.status); text = await r.text(); b.disabled = false; } catch { b.textContent = 'The script didn\u2019t load. Try again when you\u2019re online.'; }
+  b.onclick = async () => { try { await navigator.clipboard.writeText(text); toast('Copied. Now paste it into Scriptable.'); } catch { toast('Copying didn\u2019t work. Try again.'); } };
+}
 function openMenu() {
   const list = dayEntries(S.day), y = C.addDays(S.day, -1), ny = dayEntries(y).length, done = !!kv('done', {})[S.day], mi = (a, t, sub = '', dis = false) => `<button class="mi" data-a="${a}" ${dis ? 'disabled style="opacity:.45"' : ''}><span>${t}</span><small>${sub}</small></button>`;
-  sheet({ title: `${relDay(S.day)}, ${fmtDay(S.day, { month: 'short', day: 'numeric' })}`, body: `<div class="list">${mi('selDay', 'Copy or move this whole day', plural(list.length, 'food'), !list.length)}${mi('copyPrev', 'Copy the day before to here', plural(ny, 'food'), !ny)}${mi('done', done ? 'Mark day as not complete' : 'Mark day complete', done ? '' : 'shows in the export')}</div><div class="list">${mi('export', 'Export for your dietitian')}${mi('goals', 'Daily goals')}${mi('mine', 'My foods and meals')}${mi('saveFile', canPick && kv('handle') ? 'Save to your log file now' : 'Save log to Files', unsaved() ? plural(unsaved(), 'change') : kv('savedAt') ? 'up to date' : '')}${mi('settings', 'Settings and log file')}</div>` });
+  sheet({ title: `${relDay(S.day)}, ${fmtDay(S.day, { month: 'short', day: 'numeric' })}`, body: `<div class="list">${mi('selDay', 'Copy or move this whole day', plural(list.length, 'food'), !list.length)}${mi('copyPrev', 'Copy the day before to here', plural(ny, 'food'), !ny)}${mi('done', done ? 'Mark day as not complete' : 'Mark day complete', done ? '' : 'shows in the export')}</div><div class="list">${mi('export', 'Export for your dietitian')}${mi('goals', 'Daily goals')}${mi('mine', 'My foods and meals')}${mi('saveFile', fileIo() ? 'Check your log file now' : 'Save log to Files', unsaved() ? plural(unsaved(), 'change') : kv('savedAt') ? 'up to date' : '')}${mi('settings', 'Settings and log file')}</div>` });
 }
 
 /* ================= actions ================= */
@@ -576,7 +680,7 @@ const A = {
   selDay: () => { closeAll(); S.mode = null; S.sel = new Set(dayEntries(S.day).map((e) => e.id)); render(); },
   copyPrev: () => { closeAll(); const es = dayEntries(C.addDays(S.day, -1)); change({ put: es.map((e) => ({ ...e, id: uid(), day: S.day, seq: nextSeq() })) }, `Copied ${plural(es.length, 'food')} ${dayLabel(S.day)}`); },
   done: async () => { const d = { ...kv('done', {}) }; if (d[S.day]) delete d[S.day]; else d[S.day] = true; await setKv('done', d); closeAll(); render(); },
-  goals: () => { closeAll(); openGoals(); }, settings: () => { closeAll(); openSettings(); }, mine: () => { closeAll(); openAdd({ tab: 'mine' }); }, saveFile, openLog: pickFile, startNew: async () => { await setKv('started', true); if (canPick) await saveFile(); render(); }, hideInstall: async () => { await setKv('hideInstall', true); renderDay(); }, retryDb: () => loadDb(),
+  goals: () => { closeAll(); openGoals(); }, settings: () => { closeAll(); openSettings(); }, mine: () => { closeAll(); openAdd({ tab: 'mine' }); }, saveFile, openLog: pickFile, noTaps: openNoTaps, startNew: async () => { await setKv('started', true); if (canPick) await saveFile(); render(); }, hideInstall: async () => { await setKv('hideInstall', true); renderDay(); }, retryDb: () => loadDb(),
   tab: (el) => { S.add.tab = el.dataset.k; S.add.q = ''; drawAdd(); }, online: runOnline,
   food: (el) => { const f = pool[+el.dataset.i]; if (f.items) openMeal(f); else openDetail(makeItem(f), 'food'); }, plus: (el) => { const f = pool[+el.dataset.i]; toPlate(f.items ?? [makeItem(f)]); },
   newFood: () => openFoodForm(null, { name: S.add?.tab === 'search' ? S.add.q : '' }),
@@ -618,13 +722,14 @@ const wake = () => {
 // The iPhone keyboard covers fixed panels, so keep sheets inside the visible area.
 const fit = () => { const v = window.visualViewport; if (!v) return; const r = document.documentElement.style; const kb = v.scale > 1.01 ? 0 : Math.max(0, innerHeight - v.height - v.offsetTop); r.setProperty('--kb', `${kb}px`); r.setProperty('--vt', `${v.scale > 1.01 ? 0 : Math.max(0, v.offsetTop)}px`); r.setProperty('--foot', kb > 80 ? '0px' : 'env(safe-area-inset-bottom,0px)'); };
 window.visualViewport?.addEventListener('resize', fit); window.visualViewport?.addEventListener('scroll', fit);
-document.addEventListener('visibilitychange', wake); setInterval(wake, 60000);
-store.onOtherTab(async () => { await reload(); if (!sheets.length) render(); });
+// Coming back to the app: the day may have changed, and another device may have changed the file.
+document.addEventListener('visibilitychange', () => { wake(); if (!document.hidden && fileIo() && fileState !== 'locked') recheck(); }); setInterval(wake, 60000);
+store.onOtherTab(async () => { await locked(reload); refresh(); });
 
 history.scrollRestoration = 'manual'; // open at the current hour, not where the page was left
-try { await reload(); render(); toNow(); } catch (e) { console.error(e); $('#main').innerHTML = `<div class="wrap" style="padding:24px 16px"><h1 style="font:600 26px var(--serif)">Food Log can\u2019t save here</h1><p style="margin-top:8px">This browser isn\u2019t letting the page store data. If you\u2019re in a private window, open it in a normal one.</p><p class="muted small" style="margin-top:8px">${esc(e?.message)}</p></div>`; }
+try { await reload(); render(); toNow(); if (fileIo()) autosave(); } catch (e) { console.error(e); $('#main').innerHTML = `<div class="wrap" style="padding:24px 16px"><h1 style="font:600 26px var(--serif)">Food Log can\u2019t save here</h1><p style="margin-top:8px">This browser isn\u2019t letting the page store data. If you\u2019re in a private window, open it in a normal one.</p><p class="muted small" style="margin-top:8px">${esc(e?.message)}</p></div>`; }
 loadDb();
-if ('serviceWorker' in navigator) {
+if (!inHost && 'serviceWorker' in navigator) {
   const had = !!navigator.serviceWorker.controller; let go = false;
   navigator.serviceWorker.register('sw.js').then((reg) => {
     const offer = (w) => { if (w && navigator.serviceWorker.controller) toast('A new version is ready.', { label: 'Update', run: () => { go = true; w.postMessage('skip'); } }); };

@@ -5,7 +5,19 @@ A food log that runs entirely in the browser: https://quarionic.github.io/food-l
 - Timeline by hour, with a plate, tap-to-select, and copy, move and paste across days
 - 8,789 USDA foods built in (works offline), plus brand search, barcode scanning and foods entered from a label
 - Exports in Cronometer's CSV format, checked against the log before every export
-- Nothing is uploaded. Your log is one file, `food-log.json`, that you keep in Files. Chrome and Edge update it after every change; iPhone browsers can't write to Files on their own, so there you tap Save and choose Save to Files
+- Nothing is uploaded. Your log is one file, `food-log.json`, that you keep in Files
+
+## Saving to Files
+
+| Where it runs | How the file is saved |
+| --- | --- |
+| iPhone, in [Scriptable](https://apps.apple.com/app/id1405459188) with `scriptable/food-log.js` | After every change, no taps: iCloud Drive, Scriptable, Food Log, `food-log.json`. Needs a connection to open |
+| Chrome and Edge on a computer | After every change, to the file you choose |
+| iPhone, in Safari or from the Home Screen | Save to Files opens after every change. Safari has no way to write a file without it. Works offline |
+
+Menu, Settings, Save with no taps walks through the Scriptable setup.
+
+Before each write the app rereads the file. If another device changed it, the two are combined: the newest version of each food wins, and deletions stick. Each write in Scriptable is read back and compared. A file that can't be read is left alone.
 
 ## Export format
 
