@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as F from './foods.js';
 import { NUTRIENTS, NV, IDX, GROUP_ORDER, withNetCarbs, padded } from './nutrients.js';
 import * as store from './store.js';
-import { inHost, hostFile, call } from './host.js';
+import { inHost, hostFile, call, onMeet } from './host.js';
 
 /* ================= state ================= */
 const S = { entries: new Map(), foods: new Map(), meals: new Map(), kv: {}, day: C.dayOf(), sel: new Set(), mode: null, plate: [], usda: 'loading', add: null };
@@ -132,6 +132,7 @@ function autosave() {
   })());
 }
 const recheck = () => { opened = false; return autosave(); };
+onMeet(() => { if (fileState !== 'ok') recheck(); });
 
 /** Through the share sheet. Resolves to true if it was handed to something. */
 async function handOver() {
