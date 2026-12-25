@@ -557,7 +557,7 @@ function openMenu() {
 
 /* ================= actions ================= */
 const goDay = (d) => { S.day = d; render(); if (d === C.dayOf()) toNow(); else scrollTo(0, 0); };
-const toNow = () => { const h = new Date().getHours(); if (h > 9) $(`#h${h - 1}`)?.scrollIntoView({ block: 'start' }); else scrollTo(0, 0); };
+const toNow = () => { const h = new Date().getHours(); if (h > 9 && !$('.note')) $(`#h${h - 1}`)?.scrollIntoView({ block: 'start' }); else scrollTo(0, 0); };
 const A = {
   menu: openMenu, export: () => { if (sheets.length) closeAll(); openExport(); }, nutrients: () => openNutrients(dayEntries(S.day), `${relDay(S.day)}\u2019s nutrients`),
   go: (el) => goDay(el.dataset.day), add: () => openAdd(), addHour: (el) => { const h = +el.dataset.h, now = S.day === C.dayOf() && h === new Date().getHours(); openAdd({ min: now ? null : h * 60 }); },
