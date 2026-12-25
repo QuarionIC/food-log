@@ -1,6 +1,6 @@
 import * as C from './core.js';
 import * as F from './foods.js';
-import { NUTRIENTS, IDX, GROUP_ORDER, withNetCarbs } from './nutrients.js';
+import { NUTRIENTS, NV, IDX, GROUP_ORDER, withNetCarbs, padded } from './nutrients.js';
 import * as store from './store.js';
 
 /* ================= state ================= */
@@ -8,6 +8,7 @@ const S = { entries: new Map(), foods: new Map(), meals: new Map(), kv: {}, day:
 const kv = (k, d) => S.kv[k] ?? d;
 const bounds = () => kv('bounds', C.DEFAULT_BOUNDS);
 const goals = () => kv('goals', {});
+const mealNames = () => ['Uncategorized', ...kv('groups', C.GROUPS.slice(1))];
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
 let seq = 0; const nextSeq = () => (seq = Math.max(seq + 1, Date.now()));
 
@@ -40,18 +41,71 @@ function toast(msg, action) {
 const failed = (e) => { console.error(e); toast(`Not saved. ${e?.name === 'QuotaExceededError' ? 'This phone is out of storage.' : e?.message ?? 'Try again.'}`); };
 
 /* ================= saving ================= */
-/** Change the log. Nothing on screen changes unless the database confirms the write. */
+// Kept on this device only; everything else in kv travels in the log file.
+const LOCAL = new Set(['plate', 'exportOpts', 'hideInstall', 'started', 'fdcKey', 'rev', 'savedRev', 'savedAt', 'handle', 'gone']);
+let lastMod = 0;
+/** Every change goes through here. It is stamped, counted and written in one all-or-nothing step, and memory only follows the database. */
+async function commit({ entries = {}, foods = {}, meals = {}, kv: settings = {} }) {
+  const now = (lastMod = Math.max(Date.now(), lastMod + 1)), gone = { ...kv('gone', {}) }, parts = { entries, foods, meals };
+  for (const x of Object.values(parts)) { x.put = (x.put ?? []).map((e) => ({ ...e, mod: now })); x.del ??= []; for (const id of x.del) gone[id] = now; for (const e of x.put) delete gone[e.id]; }
+  const all = { ...settings, gone, rev: kv('rev', 0) + 1 };
+  try { await store.write([...Object.entries(parts).map(([s, x]) => ({ store: s, put: x.put, del: x.del })), { store: 'kv', put: Object.entries(all).map(([id, v]) => ({ id, v })) }]); } catch (e) { failed(e); return false; }
+  for (const [s, x] of Object.entries(parts)) { for (const id of x.del) S[s].delete(id); for (const e of x.put) S[s].set(e.id, e); }
+  Object.assign(S.kv, all); for (const id of entries.del ?? []) S.sel.delete(id);
+  autosave(); return true;
+}
+/** Change the log, with undo. Nothing on screen changes unless the database confirms the write. */
 async function change({ put = [], del = [] }, msg) {
   const undo = { put: [...put.map((e) => e.id), ...del].map((id) => S.entries.get(id)).filter(Boolean), del: put.map((e) => e.id).filter((id) => !S.entries.has(id)) };
-  try { await store.write([{ store: 'entries', put, del }]); } catch (e) { failed(e); return false; }
-  for (const id of del) { S.entries.delete(id); S.sel.delete(id); }
-  for (const e of put) S.entries.set(e.id, e);
+  if (!(await commit({ entries: { put, del } }))) return false;
   render();
   if (msg) toast(msg, { label: 'Undo', run: () => change(undo).then((ok) => ok && toast('Undone')) });
   return true;
 }
 async function setKv(k, v) {
+  if (!LOCAL.has(k)) { const ok = await commit({ kv: { [k]: v } }); if (ok && !sheets.length) renderBar(); return ok; }
   try { await store.write([{ store: 'kv', put: [{ id: k, v }] }]); S.kv[k] = v; return true; } catch (e) { failed(e); return false; }
+}
+
+/* ================= the log file in Files =================
+   iPhone browsers can't write to Files by themselves, so there it takes a tap and the share sheet.
+   Browsers that can keep a file open (Chrome, Edge) save to it after every change. */
+const FILE = 'food-log.json', canPick = 'showSaveFilePicker' in window;
+const unsaved = () => Math.max(0, kv('rev', 0) - kv('savedRev', 0));
+const packed = () => C.packLog({ entries: [...S.entries.values()], foods: [...S.foods.values()], meals: [...S.meals.values()], kv: Object.fromEntries(Object.entries(S.kv).filter(([k]) => !LOCAL.has(k))), gone: kv('gone', {}) });
+async function markSaved(rev) { await setKv('savedRev', rev); await setKv('savedAt', Date.now()); if (!sheets.length) renderBar(); }
+let saving = null, again = false, fileState = 'ok';
+async function writeHandle(ask) {
+  const h = kv('handle'); if (!h) return false;
+  const mode = { mode: 'readwrite' }; let p = await h.queryPermission?.(mode) ?? 'granted'; if (p !== 'granted' && ask) p = await h.requestPermission(mode);
+  if (p !== 'granted') { fileState = 'locked'; return false; }
+  const rev = kv('rev', 0), w = await h.createWritable(); await w.write(packed()); await w.close(); fileState = 'ok'; await markSaved(rev); return true;
+}
+function autosave() {
+  if (!kv('handle')) return; if (saving) { again = true; return; }
+  saving = writeHandle(false).catch((e) => { console.error(e); fileState = 'failed'; }).finally(() => { saving = null; if (!sheets.length) renderBar(); if (again) { again = false; autosave(); } });
+}
+async function saveFile() {
+  const rev = kv('rev', 0);
+  try {
+    if (canPick) { if (!kv('handle')) { const h = await window.showSaveFilePicker({ suggestedName: FILE, types: [{ description: 'Food log', accept: { 'application/json': ['.json'] } }] }); await setKv('handle', h); } if (await writeHandle(true)) toast('Saved. This file now updates after every change.'); renderBar(); return; }
+    const text = packed(), file = new File([text], FILE, { type: 'application/json' });
+    if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file] }); await markSaved(rev); toast('Log file handed over'); } else { download(FILE, text, 'application/json'); await markSaved(rev); toast(`Downloaded ${FILE}`); }
+  } catch (e) { if (e?.name !== 'AbortError') { console.error(e); toast('That didn\u2019t save. Try again.'); } }
+}
+/** Opens a log file and combines it with what is on this device; nothing newer is overwritten. */
+async function openFile(file, handle) {
+  try {
+    const theirs = C.unpackLog(await file.text()), mine = { entries: [...S.entries.values()], foods: [...S.foods.values()], meals: [...S.meals.values()], kv: Object.fromEntries(Object.entries(S.kv).filter(([k]) => !LOCAL.has(k))), gone: kv('gone', {}) };
+    const m = C.mergeLogs(mine, theirs), key = (x) => [...x.entries, ...x.foods, ...x.meals].map((e) => `${e.id}@${e.mod ?? 0}`).sort().join(), same = key(m) === key(theirs), rev = kv('rev', 0) + 1;
+    const local = { ...(handle ? { handle } : {}), started: true, gone: m.gone, rev, savedRev: same ? rev : rev - 1, ...(same ? { savedAt: Date.now() } : {}) };
+    await store.write([...['entries', 'foods', 'meals'].map((s) => ({ store: s, clear: true, put: m[s] })), { store: 'kv', put: Object.entries({ ...m.kv, ...local }).map(([id, v]) => ({ id, v })) }]);
+    await reload(); closeAll(); render(); toast(`Opened ${plural(theirs.entries.length, 'food')}${same ? '' : ', combined with what was already here'}`); if (!same) autosave();
+  } catch (e) { console.error(e); toast(e.message); }
+}
+async function pickFile() {
+  if (!canPick) { const i = document.createElement('input'); i.type = 'file'; i.accept = '.json,application/json'; i.id = 'openlog'; i.hidden = true; i.onchange = () => { if (i.files[0]) openFile(i.files[0]); i.remove(); }; document.body.append(i); i.click(); return; }
+  try { const [h] = await window.showOpenFilePicker({ types: [{ description: 'Food log', accept: { 'application/json': ['.json'] } }] }); await openFile(await h.getFile(), h); } catch (e) { if (e?.name !== 'AbortError') toast('That file didn\u2019t open.'); }
 }
 const savePlate = () => setKv('plate', S.plate);
 
@@ -101,9 +155,9 @@ function tile(e) {
     <button class="q" data-a="edit" aria-label="Edit ${esc(e.name)}, ${esc(amount(e))}"><b>${r0(n[IDX.kcal])}</b><span>${esc(C.showQty(e.qty))} ${esc(e.unit)}</span></button></div>`;
 }
 function notes(list) {
-  const out = [], last = kv('lastBackup', 0), days = (Date.now() - last) / 864e5;
-  if (isIos && !standalone && !kv('hideInstall')) out.push(`<div class="note"><span><strong>Add this to your Home Screen before you log anything.</strong> In Safari, tap Share, then Add to Home Screen, and open it from there. Safari can erase a website\u2019s data after 7 days without a visit, and the Home Screen app keeps its own separate log.</span><span><button class="btn" data-a="hideInstall">Hide this</button></span></div>`);
-  if (S.entries.size >= 25 && days > 14) out.push(`<div class="note"><span><strong>Back up your log.</strong> It only exists on this phone${last ? `, and your last backup was ${Math.floor(days)} days ago` : ''}.</span><span><button class="btn" data-a="backup">Save a backup</button></span></div>`);
+  const out = [];
+  if (isIos && !standalone && !kv('hideInstall')) out.push(`<div class="note"><span><strong>Add this to your Home Screen first.</strong> In Safari, tap Share, then Add to Home Screen, and open it from there. Until then Safari can clear what you log after 7 days without a visit, and the Home Screen app starts with its own copy.</span><span><button class="btn" data-a="hideInstall">Hide this</button></span></div>`);
+  if (!S.entries.size && !kv('started')) out.push(`<div class="note"><span><strong>Your log is a file you keep.</strong> ${canPick ? 'Choose where it lives and it updates after every change.' : 'After you log something, tap Save at the bottom and choose Save to Files. Save over the same file each time.'}</span><span class="row" style="flex-wrap:wrap"><button class="btn" data-a="openLog">Open my log file</button><button class="btn" data-a="startNew">Start a new one</button></span></div>`);
   if (S.usda === 'failed') out.push(`<div class="note"><span>The food database didn\u2019t load. Your log is fine.</span><span><button class="btn" data-a="retryDb">Try again</button></span></div>`);
   return out.join('');
 }
@@ -121,7 +175,8 @@ function renderBar() {
     html = `<div class="selhead"><span class="num small">${sum}</span><button class="btn text" data-a="clear">Done</button></div><div class="acts">${b('copy', 'Copy', 'primary')}${b('move', 'Move')}${b('time', 'Change time')}${b('viewSel', 'Nutrients')}${b('saveMeal', 'Save as meal')}${b('remove', 'Delete', 'danger')}</div>`;
   } else {
     const p = S.plate.length;
-    html = `<div class="find"><button class="s" data-a="add">${ic('search')}<span>${p ? `${plural(p, 'food')} waiting on your plate` : 'Search for a food'}</span></button><button class="ic" data-a="scan" aria-label="Scan a barcode">${ic('scan')}</button><button class="ic" data-a="quick" aria-label="Quick add">${ic('bolt')}</button></div>`;
+    const u = unsaved(), h = kv('handle');
+    html = `${u && (!h || fileState !== 'ok') ? `<button class="fileline" data-a="saveFile"><span>${h ? (fileState === 'locked' ? 'Your log file needs permission again' : 'Your log file didn\u2019t update') : `${plural(u, 'change')} not in Files yet`}</span><b>${h ? 'Reconnect' : 'Save'}</b></button>` : ''}<div class="find"><button class="s" data-a="add">${ic('search')}<span>${p ? `${plural(p, 'food')} waiting on your plate` : 'Search for a food'}</span></button><button class="ic" data-a="scan" aria-label="Scan a barcode">${ic('scan')}</button><button class="ic" data-a="quick" aria-label="Quick add">${ic('bolt')}</button></div>`;
   }
   $('#bar').innerHTML = `<div class="wrap">${html}</div>`;
   if (!sheets.length) liftToast();
@@ -146,6 +201,7 @@ function closeSheet(s = sheets.at(-1)) {
   (sheets.at(-1)?.el ?? $('#main')).inert = false;
   if (!sheets.length) document.body.style.overflow = '';
   if (s.from?.isConnected) s.from.focus({ preventScroll: true });
+  liftToast();
 }
 const closeAll = () => { if (sheets.length) closeSheet(sheets[0]); };
 
@@ -228,16 +284,16 @@ async function runOnline() {
   if (S.add === a) drawResults();
 }
 async function toPlate(items) { S.plate.push(...items.map((i) => ({ ...i, pid: uid() }))); await savePlate(); drawPlateBar(); toast(items.length === 1 ? `${items[0].name.slice(0, 40)} is on your plate` : `${plural(items.length, 'food')} added to your plate`); }
-async function rememberOnline(items) { const put = items.filter((i) => /^(fdc|off):/.test(i.src) && !S.foods.has(i.src)).map((i) => ({ id: i.src, src: i.src, name: i.name, brand: i.brand, cat: i.cat, n: i.n, portions: i.portions, barcode: i.barcode })); if (put.length) { await store.write([{ store: 'foods', put }]); for (const f of put) S.foods.set(f.id, f); } }
+async function rememberOnline(items) { const put = items.filter((i) => /^(fdc|off):/.test(i.src) && !S.foods.has(i.src)).map((i) => ({ id: i.src, src: i.src, name: i.name, brand: i.brand, cat: i.cat, n: i.n, portions: i.portions, barcode: i.barcode })); return put.length ? commit({ foods: { put } }) : true; }
 async function logItems(items, day, min, group) {
-  try { await rememberOnline(items); } catch (e) { failed(e); return false; }
+  if (!(await rememberOnline(items))) return false;
   const ok = await change({ put: items.map((i) => toEntry(i, day, min, group)) }, `Logged ${plural(items.length, 'food')} at ${C.time12(min)}`);
   if (ok) navigator.storage?.persist?.().catch(() => {});
   return ok;
 }
 
 /* ---------- food detail: add, plate item, or logged entry ---------- */
-const chart = (n, e) => GROUP_ORDER.map((g) => `<p class="sec">${g}</p><div class="list">${NUTRIENTS.map((d, i) => (d.group !== g ? '' : `<div class="nt"><span>${esc(d.name)}</span><span class="v">${n[i] == null ? '<span class="muted">no data</span>' : `${C.fmt2(n[i])} ${d.unit}`}</span>${e?.(d, i) ?? ''}</div>`)).join('')}</div>`).join('');
+const chart = (n, e) => GROUP_ORDER.map((g) => `<p class="sec">${g}</p><div class="list">${NUTRIENTS.map((d, i) => (d.group !== g || (i >= NV && n[i] == null) ? '' : `<div class="nt"><span>${esc(d.name)}</span><span class="v">${n[i] == null ? '<span class="muted">no data</span>' : `${C.fmt2(n[i])} ${d.unit}`}</span>${e?.(d, i) ?? ''}</div>`)).join('')}</div>`).join('');
 function openDetail(item, kind) {
   const it = { ...item }, entry = kind === 'entry', fav = () => !!kv('favs', {})[it.src];
   const units = it.portions?.length ? it.portions.map((p) => [...p]) : [['serving', 1]];
@@ -245,7 +301,7 @@ function openDetail(item, kind) {
   const bodyHtml = `<p class="muted small">${esc([it.cat, it.src.startsWith('usda:') ? 'USDA database' : it.src.startsWith('fdc:') ? 'USDA branded foods, from the label' : it.src.startsWith('off:') ? 'Open Food Facts, check against the label' : it.src === 'quick' ? 'Quick add' : 'Your food'].filter(Boolean).join(' \u00b7 '))}</p>
     <div class="qty"><input id="d-qty" inputmode="decimal" aria-label="Amount" autocomplete="off" value="${C.showQty(it.qty)}"><select id="d-unit" aria-label="Unit">${units.map((p, i) => { const g = units.find((x) => x[0] === 'g'); return `<option value="${i}" ${p[0] === it.unit ? 'selected' : ''}>${esc(p[0])}${g && !/^(g|oz)$/.test(p[0]) && !/\d g\)$/.test(p[0]) ? ` (${r1(p[1] / g[1])} g)` : ''}</option>`; }).join('')}</select></div>
     <div class="live" id="d-live"></div><p class="err" id="d-err" hidden></p>
-    ${entry ? `<div class="two"><label class="f">Date<input type="date" id="d-day" value="${it.day}"></label><label class="f">Time<input type="time" id="d-time" value="${C.time24(it.min)}"></label></div><label class="f">Meal in the export<select id="d-group"><option value="">By time of day (${esc(C.groupAt(it.min, bounds()))})</option>${C.GROUPS.map((g) => `<option ${it.group === g ? 'selected' : ''}>${g}</option>`).join('')}</select></label>` : ''}
+    ${entry ? `<div class="two"><label class="f">Date<input type="date" id="d-day" value="${it.day}"></label><label class="f">Time<input type="time" id="d-time" value="${C.time24(it.min)}"></label></div><label class="f">Meal in the export<select id="d-group"><option value="">By time of day (${esc(C.groupAt(it.min, bounds()))})</option>${[...new Set([...mealNames(), ...(it.group ? [it.group] : [])])].map((g) => `<option ${it.group === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select></label>` : ''}
     <div class="row" style="flex-wrap:wrap"><button class="btn" data-x="fav" ${it.src === 'quick' ? 'hidden' : ''}></button>${it.src.startsWith('custom:') && S.foods.has(it.src) ? '<button class="btn" data-x="editFood">Edit food</button>' : ''}${kind === 'food' ? '' : '<button class="btn danger" data-x="del">Delete</button>'}</div>
     <details><summary>All nutrients in this amount</summary><div id="d-all" style="display:grid;gap:14px"></div></details>`;
   const s = sheet({ title: C.csvName(it), body: bodyHtml, foot: entry ? '<button class="btn primary" data-x="save">Save</button>' : kind === 'plate' ? '<button class="btn primary" data-x="save">Update</button>' : '<button class="btn" data-x="log">Log now</button><button class="btn primary" data-x="plate">Add to plate</button>' });
@@ -290,9 +346,9 @@ function refreshPlate() {
 }
 
 /* ---------- custom food from a label ---------- */
-const LABEL = ['kcal', 'fat', 'sat', 'trans', 'cholesterol', 'sodium', 'carbs', 'fiber', 'solFiber', 'insolFiber', 'sugars', 'addedSugars', 'protein', 'vitD', 'calcium', 'iron', 'potassium'];
+const LABEL = ['kcal', 'fat', 'sat', 'trans', 'cholesterol', 'sodium', 'carbs', 'fiber', 'solFiber', 'insolFiber', 'sugars', 'addedSugars', 'sugarAlcohol', 'protein', 'vitD', 'calcium', 'iron', 'potassium'];
 function openFoodForm(food, preset = {}) {
-  const f = food ?? preset, rest = NUTRIENTS.filter((d) => !LABEL.includes(d.key) && !d.derived), by = Object.fromEntries(NUTRIENTS.map((d) => [d.key, d]));
+  const f = food ?? preset, rest = NUTRIENTS.filter((d) => !LABEL.includes(d.key) && !d.derived && d.key !== 'vitAiu'), by = Object.fromEntries(NUTRIENTS.map((d) => [d.key, d]));
   const inp = (d) => `<label class="f">${esc(d.key === 'kcal' ? 'Calories' : d.name)}${d.key === 'kcal' ? '' : ` (${d.unit})`}<input inputmode="decimal" autocomplete="off" data-n="${d.key}" value="${f.n?.[IDX[d.key]] ?? ''}"></label>`;
   const s = sheet({ title: food ? 'Edit food' : 'New food', full: true, foot: `${food ? '<button class="btn danger" data-x="del">Delete</button>' : ''}<button class="btn primary" data-x="save">Save food</button>`, body: `
     <label class="f">Name<input id="f-name" autocomplete="off" value="${esc(f.name ?? '')}"></label>
@@ -305,7 +361,7 @@ function openFoodForm(food, preset = {}) {
   const q = (x) => $(x, s.el);
   s.el.addEventListener('click', async (ev) => {
     const x = ev.target.closest('[data-x]')?.dataset.x; if (!x) return;
-    if (x === 'del') { try { await store.write([{ store: 'foods', del: [food.id] }]); S.foods.delete(food.id); const fv = { ...kv('favs', {}) }; if (fv[food.id]) { delete fv[food.id]; await setKv('favs', fv); } } catch (e) { failed(e); return; } closeSheet(s); if (S.add) drawResults(); toast('Food deleted. Past entries are unchanged.'); return; }
+    if (x === 'del') { const fv = { ...kv('favs', {}) }; delete fv[food.id]; if (!(await commit({ foods: { del: [food.id] }, kv: { favs: fv } }))) return; closeSheet(s); if (S.add) drawResults(); toast('Food deleted. Past entries are unchanged.'); return; }
     const err = (m, el) => { q('#f-err').hidden = false; q('#f-err').textContent = m; el?.focus(); };
     const name = C.cleanName(q('#f-name').value), n = F.emptyNutrients(); if (!name) return err('Give the food a name.', q('#f-name'));
     for (const el of s.el.querySelectorAll('[data-n]')) { const v = el.value.trim().replace(',', '.'); if (v === '') continue; if (!/^(\d+\.?\d*|\.\d+)$/.test(v)) return err(`\u201c${el.value}\u201d isn\u2019t a number.`, el); n[IDX[el.dataset.n]] = Number(v); }
@@ -314,8 +370,8 @@ function openFoodForm(food, preset = {}) {
     const gt = q('#f-g').value.trim(), g = gt ? C.parseQty(gt) : null; if (gt && !g) return err('The serving weight isn\u2019t a number.', q('#f-g'));
     const unitName = C.cleanName(q('#f-unit').value) || 'serving', id = food?.id ?? `custom:${uid()}`;
     const rec = { id, src: id, name, brand: C.cleanName(q('#f-brand').value), cat: q('#f-cat').value, barcode: q('#f-code').value.replace(/\D/g, ''), unitName, unitG: g, n, portions: [[unitName === 'g' ? 'serving' : unitName, 1], ...(g ? [['g', 1 / g], ['oz', 28.349523 / g]] : [])] };
-    try { await store.write([{ store: 'foods', put: [rec] }]); } catch (e) { failed(e); return; }
-    S.foods.set(id, rec); closeSheet(s); if (S.add) drawResults(); toast('Food saved'); if (!food && S.add) openDetail(makeItem(rec), 'food');
+    if (!(await commit({ foods: { put: [rec] } }))) return;
+    closeSheet(s); if (S.add) drawResults(); toast('Food saved'); if (!food && S.add) openDetail(makeItem(rec), 'food');
   });
 }
 
@@ -406,17 +462,18 @@ const dayLabel = (d) => `to ${relDay(d) === 'Today' ? 'today' : relDay(d) === 'T
 /* ---------- export ---------- */
 function openExport() {
   const t = C.dayOf(), o = { preset: '7', from: C.addDays(t, -6), to: t, daily: true, servings: true, nutrients: true, groups: false, ...kv('exportOpts', {}) };
+  let learned = '';
   if (o.preset !== 'custom') { o.to = t; }
   const s = sheet({ title: 'Export for your dietitian', full: true, body: '<div id="ex" style="display:grid;gap:14px"></div>' });
   const first = [...S.entries.values()].reduce((m, e) => (e.day < m ? e.day : m), t);
   let files = [];
   const draw = () => {
     if (o.preset !== 'custom') { o.to = t; o.from = o.preset === 'all' ? first : C.addDays(t, -(+o.preset - 1)); }
-    const es = [...S.entries.values()].filter((e) => e.day >= o.from && e.day <= o.to), days = new Set(es.map((e) => e.day)), span = C.dayRange(o.from, o.to), gaps = span.filter((d) => !days.has(d)), opt = { bounds: bounds() };
+    const es = [...S.entries.values()].filter((e) => e.day >= o.from && e.day <= o.to), days = new Set(es.map((e) => e.day)), span = C.dayRange(o.from, o.to), gaps = span.filter((d) => !days.has(d)), own = kv('layout'), opt = { bounds: bounds(), names: mealNames(), ...(own ? { layout: own } : {}) };
     files = []; let bad = [];
     try {
       const daily = o.daily ? C.dailyCsv(es, o.from, o.to, { ...opt, groups: o.groups, completed: kv('done', {}) }) : null, servings = o.servings ? C.servingsCsv(es, o.from, o.to, { ...opt, nutrients: o.nutrients }) : null;
-      bad = C.checkExport(es, o.from, o.to, { servings, daily, nutrients: o.nutrients, groups: o.groups });
+      bad = C.checkExport(es, o.from, o.to, { servings, daily, groups: o.groups, ...(own ? { layout: own } : {}) });
       if (daily) files.push(['dailysummary.csv', daily]); if (servings) files.push(['servings.csv', servings]);
     } catch (e) { bad = [e.message]; }
     const ready = es.length && files.length && !bad.length;
@@ -426,7 +483,8 @@ function openExport() {
       <div class="list"><label class="opt"><input type="checkbox" data-o="daily" ${o.daily ? 'checked' : ''}><span>Daily Nutrition<small>dailysummary.csv. One row of totals per day.</small></span></label>
       <label class="opt" ${o.daily ? '' : 'hidden'} style="padding-left:47px"><input type="checkbox" data-o="groups" ${o.groups ? 'checked' : ''}><span>Include diary group rows<small>Adds a row for each meal above each day\u2019s total.</small></span></label>
       <label class="opt"><input type="checkbox" data-o="servings" ${o.servings ? 'checked' : ''}><span>Food &amp; Recipe Entries<small>servings.csv. One row per food, with time, meal and amount.</small></span></label>
-      <label class="opt" ${o.servings ? '' : 'hidden'} style="padding-left:47px"><input type="checkbox" data-o="nutrients" ${o.nutrients ? 'checked' : ''}><span>Nutrients for every food<small>Cronometer dropped these columns from this file in mid-2026. On is more complete; off matches the current file.</small></span></label></div>
+      <label class="opt" ${o.servings ? '' : 'hidden'} style="padding-left:47px"><input type="checkbox" data-o="nutrients" ${o.nutrients ? 'checked' : ''}><span>Nutrients for every food<small>${own?.servings ? (own.servings.some((h) => C.columnOf(h)) ? 'Your Cronometer file has these. Keep this on to match it.' : 'Your Cronometer file doesn\u2019t have these. Off matches it; on is more complete.') : 'Cronometer dropped these columns from many accounts in mid-2026. On is more complete.'}</small></span></label></div>
+      <div class="list"><div class="opt"><span class="grow">${own ? 'Layout copied from your Cronometer account' : 'Match my own Cronometer file'}<small>${own ? `${[own.daily && `Daily Nutrition: ${own.daily.length} columns`, own.servings && `Food & Recipe Entries: ${own.servings.length} columns`].filter(Boolean).map(esc).join('. ')}. Dates look like ${esc(C.fmtDate('2026-09-04', own.date))}.` : 'Your account\u2019s settings change the columns, dates and meal names. Pick a file you exported from cronometer.com and this app copies its layout exactly. Only the layout is read.'}</small>${learned ? `<small class="ok">${esc(learned)}</small>` : ''}<span class="row" style="flex-wrap:wrap;margin-top:8px"><label class="btn" style="position:relative">${own ? 'Choose another file' : 'Choose files'}<input type="file" id="own" accept=".csv,text/csv,text/plain" multiple style="position:absolute;inset:0;opacity:0;min-height:0;padding:0"></label>${own ? '<button class="btn text" data-x="std">Use the standard layout</button>' : ''}</span></span></div></div>
       ${bad.length ? `<p class="err" role="alert">The files don\u2019t match your log, so they weren\u2019t made. ${esc(bad.slice(0, 3).join('; '))}</p>` : es.length ? `<p class="ok">Checked: every row and total in ${files.length === 1 ? 'this file matches' : 'these files matches'} your log.</p>` : '<p class="muted">There\u2019s nothing logged in these dates.</p>'}
       ${ready ? files.map(([n, x]) => `<details><summary>Preview ${n}</summary><pre>${esc(x.split('\n').slice(0, 6).join('\n'))}</pre></details>`).join('') : ''}`;
     const fs = files.map(([n, x]) => new File([x], n, { type: 'text/csv' })), can = navigator.canShare?.({ files: fs });
@@ -434,10 +492,22 @@ function openExport() {
   };
   draw();
   const keep = () => setKv('exportOpts', { preset: o.preset, daily: o.daily, servings: o.servings, nutrients: o.nutrients, groups: o.groups, ...(o.preset === 'custom' ? { from: o.from, to: o.to } : {}) });
-  s.el.addEventListener('change', (ev) => { const k = ev.target.dataset.o; if (!k) return; if (ev.target.type === 'checkbox') o[k] = ev.target.checked; else if (C.isDay(ev.target.value)) { o[k] = ev.target.value; if (o.from > o.to) { if (k === 'from') o.to = o.from; else o.from = o.to; } } draw(); keep(); });
+  const learn = async (list) => {
+    try {
+      let layout = kv('layout', {}), said = [], names = [], times = {}; const read = [];
+      for (const f of list) { const got = C.learnLayout(await f.text(), layout); layout = got.layout; read.push(got); names.push(...got.groups); Object.assign(times, got.groupTimes); said.push(`${got.kind === 'daily' ? 'Daily Nutrition' : 'Food & Recipe Entries'}: ${got.columns} columns copied${got.unknown.length ? `, ${plural(got.unknown.length, 'column')} this app has no data for (${got.unknown.join(', ')})` : ''}`); }
+      if (read.some((x) => x.ambiguous)) said.push('The dates in that file could be read month-first or day-first; month-first was used');
+      const set = { layout }; names = [...new Set(names)].filter((x) => x !== 'Uncategorized');
+      if (names.length) { const fit = C.fitMeals(names, times, bounds()); set.bounds = fit.bounds; set.groups = [...new Set([...names, ...fit.bounds.map((x) => x[1])])]; if (fit.unplaced.length) said.push(`Check your meal times in Settings: ${fit.unplaced.join(', ')} ${fit.unplaced.length === 1 ? 'isn\u2019t' : 'aren\u2019t'} matched to a time of day yet`); }
+      const sv = read.find((x) => x.kind === 'servings'), dy = read.find((x) => x.kind === 'daily'); if (sv) o.nutrients = sv.layout.servings.some((h) => C.columnOf(h)); if (dy) o.groups = dy.layout.daily.some((h) => /^group$/i.test(h));
+      if (await commit({ kv: set })) { learned = said.join('. ') + '.'; draw(); keep(); }
+    } catch (e) { toast(e.message); }
+  };
+  s.el.addEventListener('change', (ev) => { if (ev.target.id === 'own' && ev.target.files.length) return learn([...ev.target.files]); const k = ev.target.dataset.o; if (!k) return; if (ev.target.type === 'checkbox') o[k] = ev.target.checked; else if (C.isDay(ev.target.value)) { o[k] = ev.target.value; if (o.from > o.to) { if (k === 'from') o.to = o.from; else o.from = o.to; } } draw(); keep(); });
   s.el.addEventListener('click', async (ev) => {
     const p = ev.target.closest('[data-p]')?.dataset.p, x = ev.target.closest('[data-x]')?.dataset.x;
     if (p) { o.preset = p; draw(); keep(); }
+    if (x === 'std') commit({ kv: { layout: null } }).then((ok) => { if (ok) { learned = ''; draw(); } });
     if (x === 'down') { for (const [n, d] of files) download(n, d, 'text/csv'); toast(`Downloaded ${files.map((f) => f[0]).join(' and ')}`); }
     if (x === 'share') shareFiles(files, 'text/csv', `Food log, ${fmtDay(o.from, { month: 'short', day: 'numeric' })} \u2013 ${fmtDay(o.to, { month: 'short', day: 'numeric', year: 'numeric' })}`);
   });
@@ -446,23 +516,6 @@ function download(name, data, type) { const a = document.createElement('a'); a.h
 async function shareFiles(files, type, title) {
   try { await navigator.share({ files: files.map(([n, x]) => new File([x], n, { type })), title }); return true; }
   catch (e) { if (e?.name === 'AbortError') return false; for (const [n, x] of files) download(n, x, type); toast('Sharing didn\u2019t open, so the files were downloaded instead.'); return true; }
-}
-
-/* ---------- backup ---------- */
-async function backup() {
-  const kvs = { ...S.kv }; delete kvs.plate; delete kvs.fdcKey;
-  const data = JSON.stringify({ app: 'food-log', version: 1, made: new Date().toISOString(), entries: [...S.entries.values()], foods: [...S.foods.values()], meals: [...S.meals.values()], kv: kvs });
-  const f = [[`food-log-backup-${C.dayOf()}.json`, data]], file = new File([data], f[0][0], { type: 'application/json' });
-  let ok = true; if (navigator.canShare?.({ files: [file] })) ok = await shareFiles(f, 'application/json', 'Food log backup'); else download(f[0][0], data, 'application/json');
-  if (ok) { await setKv('lastBackup', Date.now()); renderDay(); }
-}
-async function restore(file) {
-  try {
-    const d = C.validateBackup(JSON.parse(await file.text()));
-    const kvs = Object.entries(d.kv ?? {}).map(([id, v]) => ({ id, v })), foods = (d.foods ?? []).filter((f) => f?.id && Array.isArray(f.n)), meals = (d.meals ?? []).filter((m) => m?.id && Array.isArray(m.items));
-    await store.write([{ store: 'entries', put: d.entries }, { store: 'foods', put: foods }, { store: 'meals', put: meals }, { store: 'kv', put: kvs }]);
-    await reload(); closeAll(); render(); toast(`Restored ${plural(d.entries.length, 'food')}`);
-  } catch (e) { toast(e instanceof SyntaxError ? 'That file isn\u2019t a food log backup.' : e.message); }
 }
 
 /* ---------- goals and settings ---------- */
@@ -476,23 +529,30 @@ function openGoals() {
   });
 }
 function openSettings() {
-  const b = bounds(), names = ['Breakfast starts', 'Lunch starts', 'Afternoon snack starts', 'Dinner starts', 'Evening snack starts'];
-  const s = sheet({ title: 'Settings', full: true, body: `<p class="sec">Meals in the export</p><p class="muted small">Cronometer files every food under a meal. These times decide which one. You can override any single food.</p><div class="two">${names.map((n, i) => `<label class="f">${n}<input type="time" data-b="${i}" value="${C.time24(b[i][0])}"></label>`).join('')}</div>
+  const b = bounds().map((x) => [...x]), at = kv('savedAt');
+  const s = sheet({ title: 'Settings', full: true, body: `<p class="sec">Your log file</p><p class="muted small">${canPick ? (kv('handle') ? `Saving to ${esc(kv('handle').name)} after every change.` : 'Choose a file and it updates after every change.') : 'iPhone doesn\u2019t let a web app write to Files on its own, so saving takes a tap: choose Save to Files, pick the same folder, and Replace. The app keeps a working copy in between.'}${at ? ` Last saved ${esc(new Date(at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}${unsaved() ? `, ${plural(unsaved(), 'change')} since` : ''}.` : ''}</p><div class="row" style="flex-wrap:wrap"><button class="btn primary" data-a="saveFile">${canPick && kv('handle') ? 'Save now' : 'Save to Files'}</button><button class="btn" data-a="openLog">Open a log file</button></div>
+    <p class="sec">Meals in the export</p><p class="muted small">Cronometer files every food under a meal. These times decide which one, and you can override any single food. Use the same names as your Cronometer account.</p><label class="f">Meal names, in order<input id="mealnames" autocomplete="off" value="${esc(mealNames().slice(1).join(', '))}"></label><div style="display:grid;gap:8px">${b.map(([t, g], i) => `<div class="two"><input type="time" data-b="${i}" aria-label="Starts at" value="${C.time24(t)}"><select data-bg="${i}" aria-label="Meal">${[...new Set([...mealNames().slice(1), g])].map((m) => `<option ${m === g ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select></div>`).join('')}</div>
     <div class="list"><label class="opt"><input type="checkbox" data-s="allHours" ${kv('allHours') ? 'checked' : ''}><span>Show all 24 hours<small>Off shows 6 AM to 10 PM plus any hour with food.</small></span></label></div>
-    <p class="sec">Backup</p><p class="muted small">Your log lives only on this device. Save a backup now and then, and before changing phones.</p><div class="row" style="flex-wrap:wrap"><button class="btn" data-a="backup">Save a backup</button><label class="btn" style="cursor:pointer;display:inline-flex;align-items:center">Restore a backup<input type="file" id="restore" accept=".json,application/json" style="position:absolute;width:1px;height:1px;min-height:0;opacity:0;padding:0"></label></div>
     <p class="sec">Brand lookup key</p><label class="f">USDA FoodData Central API key (optional)<input id="fdc" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(kv('fdcKey', ''))}"></label><p class="muted small">Brand search works without a key, with a small hourly limit. A free key from fdc.nal.usda.gov raises it. It stays on this device.</p>
     <p class="sec">Where the numbers come from</p><p class="muted small">Common foods: USDA National Nutrient Database for Standard Reference, Release 28. Brands: USDA FoodData Central, then Open Food Facts. USDA\u2019s common foods have no data for soluble fiber, oxalate, phytate or added sugars, so those stay blank unless a label gives them.</p>` });
   s.el.addEventListener('change', async (ev) => {
     const el = ev.target;
-    if (el.dataset.b) { const next = b.map((x) => [...x]), v = C.parseTime(el.value); if (v == null) return; next[+el.dataset.b][0] = v; if (next.some((x, i) => i && x[0] <= next[i - 1][0])) { el.value = C.time24(b[+el.dataset.b][0]); return toast('Meal times need to stay in order.'); } if (await setKv('bounds', next)) { b.splice(0, b.length, ...next); toast('Saved'); } }
+    if (el.dataset.b || el.dataset.bg) {
+      const next = b.map((x) => [...x]); if (el.dataset.bg) next[+el.dataset.bg][1] = el.value; else { const v = C.parseTime(el.value); if (v == null) return; next[+el.dataset.b][0] = v; }
+      if (next.some((x, i) => i && x[0] <= next[i - 1][0])) { el.value = C.time24(b[+el.dataset.b][0]); return toast('Meal times need to stay in order.'); }
+      if (await setKv('bounds', next)) { b.splice(0, b.length, ...next); toast('Saved'); }
+    }
+    if (el.id === 'mealnames') {
+      const next = [...new Set(el.value.split(',').map(C.cleanName).filter((x) => x && !/^(total|uncategorized)$/i.test(x)))], old = mealNames().slice(1); if (!next.length) { el.value = old.join(', '); return toast('Keep at least one meal.'); }
+      const now = b.map(([t, g]) => [t, next.includes(g) ? g : next[old.indexOf(g)] ?? next[0]]); if (await commit({ kv: { groups: next, bounds: now } })) { closeSheet(s); openSettings(); toast('Meal names saved'); }
+    }
     if (el.dataset.s) { await setKv(el.dataset.s, el.checked); renderDay(); }
     if (el.id === 'fdc') { await setKv('fdcKey', el.value.trim()); toast('Saved'); }
-    if (el.id === 'restore' && el.files[0]) restore(el.files[0]);
   });
 }
 function openMenu() {
   const list = dayEntries(S.day), y = C.addDays(S.day, -1), ny = dayEntries(y).length, done = !!kv('done', {})[S.day], mi = (a, t, sub = '', dis = false) => `<button class="mi" data-a="${a}" ${dis ? 'disabled style="opacity:.45"' : ''}><span>${t}</span><small>${sub}</small></button>`;
-  sheet({ title: `${relDay(S.day)}, ${fmtDay(S.day, { month: 'short', day: 'numeric' })}`, body: `<div class="list">${mi('selDay', 'Copy or move this whole day', plural(list.length, 'food'), !list.length)}${mi('copyPrev', 'Copy the day before to here', plural(ny, 'food'), !ny)}${mi('done', done ? 'Mark day as not complete' : 'Mark day complete', done ? '' : 'shows in the export')}</div><div class="list">${mi('export', 'Export for your dietitian')}${mi('goals', 'Daily goals')}${mi('mine', 'My foods and meals')}${mi('settings', 'Settings and backup')}</div>` });
+  sheet({ title: `${relDay(S.day)}, ${fmtDay(S.day, { month: 'short', day: 'numeric' })}`, body: `<div class="list">${mi('selDay', 'Copy or move this whole day', plural(list.length, 'food'), !list.length)}${mi('copyPrev', 'Copy the day before to here', plural(ny, 'food'), !ny)}${mi('done', done ? 'Mark day as not complete' : 'Mark day complete', done ? '' : 'shows in the export')}</div><div class="list">${mi('export', 'Export for your dietitian')}${mi('goals', 'Daily goals')}${mi('mine', 'My foods and meals')}${mi('saveFile', canPick && kv('handle') ? 'Save to your log file now' : 'Save log to Files', unsaved() ? plural(unsaved(), 'change') : kv('savedAt') ? 'up to date' : '')}${mi('settings', 'Settings and log file')}</div>` });
 }
 
 /* ================= actions ================= */
@@ -508,7 +568,7 @@ const A = {
   clear: () => { S.sel.clear(); S.mode = null; render(); }, copy: () => { S.mode = 'copy'; renderDay(); renderBar(); }, move: () => { S.mode = 'move'; renderDay(); renderBar(); },
   remove: () => { const es = selected(); change({ del: es.map((e) => e.id) }, `Deleted ${plural(es.length, 'food')}`); }, viewSel: () => openNutrients(selected(), `${plural(S.sel.size, 'selected food')}`),
   time: () => { const es = selected(); pickWhen(`Change time of ${plural(es.length, 'food')}`, es[0].day, es[0].min, 'Save', async (day, min) => { if (await change({ put: es.map((e) => C.placed(e, { day, min })) }, `Changed to ${C.time12(min)}`)) A.clear(); }); },
-  saveMeal: () => { const es = selected(), s = sheet({ title: 'Save as meal', body: `<label class="f">Name<input id="mn" autocomplete="off" placeholder="Usual breakfast"></label><p class="muted small">${plural(es.length, 'food')}. Find it under My foods and log them all with one tap.</p>`, foot: '<button class="btn primary" data-x="ok">Save meal</button>' }); $('#mn')?.focus(); s.el.addEventListener('click', async (ev) => { if (!ev.target.closest('[data-x=ok]')) return; const name = C.cleanName($('#mn').value); if (!name) return toast('Give the meal a name.'); const m = { id: `meal:${uid()}`, src: '', name, items: es.map(({ src, name: nm, brand, cat, n, portions, qty, unit, mult, barcode }) => ({ src, name: nm, brand, cat, n, portions, qty, unit, mult, barcode })) }; m.src = m.id; try { await store.write([{ store: 'meals', put: [m] }]); } catch (e) { return failed(e); } S.meals.set(m.id, m); closeSheet(s); A.clear(); toast('Meal saved'); }); },
+  saveMeal: () => { const es = selected(), s = sheet({ title: 'Save as meal', body: `<label class="f">Name<input id="mn" autocomplete="off" placeholder="Usual breakfast"></label><p class="muted small">${plural(es.length, 'food')}. Find it under My foods and log them all with one tap.</p>`, foot: '<button class="btn primary" data-x="ok">Save meal</button>' }); $('#mn')?.focus(); s.el.addEventListener('click', async (ev) => { if (!ev.target.closest('[data-x=ok]')) return; const name = C.cleanName($('#mn').value); if (!name) return toast('Give the meal a name.'); const m = { id: `meal:${uid()}`, src: '', name, items: es.map(({ src, name: nm, brand, cat, n, portions, qty, unit, mult, barcode }) => ({ src, name: nm, brand, cat, n, portions, qty, unit, mult, barcode })) }; m.src = m.id; if (!(await commit({ meals: { put: [m] } }))) return; closeSheet(s); A.clear(); toast('Meal saved'); }); },
   pasteHour: (el) => { const h = +el.dataset.h; drop([{ day: S.day, hour: h }], { label: `at ${C.time12(h * 60).replace(':00', '')}` }); },
   toDay: () => drop([{ day: S.day }], { label: dayLabel(S.day) }), multi: () => drop([{ day: S.day }], { keep: true, label: dayLabel(S.day) }),
   toNow: () => { const d = C.dayOf(), m = C.minOf(); drop([{ day: d, min: m }], { label: `at ${C.time12(m)} today` }).then(() => goDay(d)); }, toToday: () => { const d = C.dayOf(); drop([{ day: d }], { label: 'to today' }).then(() => goDay(d)); }, toTomorrow: () => drop([{ day: C.addDays(C.dayOf(), 1) }], { label: 'to tomorrow' }),
@@ -516,7 +576,7 @@ const A = {
   selDay: () => { closeAll(); S.mode = null; S.sel = new Set(dayEntries(S.day).map((e) => e.id)); render(); },
   copyPrev: () => { closeAll(); const es = dayEntries(C.addDays(S.day, -1)); change({ put: es.map((e) => ({ ...e, id: uid(), day: S.day, seq: nextSeq() })) }, `Copied ${plural(es.length, 'food')} ${dayLabel(S.day)}`); },
   done: async () => { const d = { ...kv('done', {}) }; if (d[S.day]) delete d[S.day]; else d[S.day] = true; await setKv('done', d); closeAll(); render(); },
-  goals: () => { closeAll(); openGoals(); }, settings: () => { closeAll(); openSettings(); }, mine: () => { closeAll(); openAdd({ tab: 'mine' }); }, backup, hideInstall: async () => { await setKv('hideInstall', true); renderDay(); }, retryDb: () => loadDb(),
+  goals: () => { closeAll(); openGoals(); }, settings: () => { closeAll(); openSettings(); }, mine: () => { closeAll(); openAdd({ tab: 'mine' }); }, saveFile, openLog: pickFile, startNew: async () => { await setKv('started', true); if (canPick) await saveFile(); render(); }, hideInstall: async () => { await setKv('hideInstall', true); renderDay(); }, retryDb: () => loadDb(),
   tab: (el) => { S.add.tab = el.dataset.k; S.add.q = ''; drawAdd(); }, online: runOnline,
   food: (el) => { const f = pool[+el.dataset.i]; if (f.items) openMeal(f); else openDetail(makeItem(f), 'food'); }, plus: (el) => { const f = pool[+el.dataset.i]; toPlate(f.items ?? [makeItem(f)]); },
   newFood: () => openFoodForm(null, { name: S.add?.tab === 'search' ? S.add.q : '' }),
@@ -527,7 +587,7 @@ const A = {
 };
 function openMeal(m) {
   const s = sheet({ title: m.name, body: `<div class="list">${m.items.map((i) => `<div class="nt"><span>${esc(C.csvName(i))}</span><span class="v">${r0(C.nutrientsOf(i)[IDX.kcal])} kcal</span><small>${esc(amount(i))}</small></div>`).join('')}</div>`, foot: '<button class="btn danger" data-x="del">Delete meal</button><button class="btn primary" data-x="ok">Add to plate</button>' });
-  s.el.addEventListener('click', async (ev) => { const x = ev.target.closest('[data-x]')?.dataset.x; if (x === 'ok') { closeSheet(s); toPlate(m.items); } if (x === 'del') { try { await store.write([{ store: 'meals', del: [m.id] }]); } catch (e) { return failed(e); } S.meals.delete(m.id); closeSheet(s); drawResults(); toast('Meal deleted'); } });
+  s.el.addEventListener('click', async (ev) => { const x = ev.target.closest('[data-x]')?.dataset.x; if (x === 'ok') { closeSheet(s); toPlate(m.items); } if (x === 'del') { if (!(await commit({ meals: { del: [m.id] } }))) return; closeSheet(s); drawResults(); toast('Meal deleted'); } });
 }
 
 document.addEventListener('click', (ev) => { const el = ev.target.closest('[data-a]'); if (el && !el.disabled) A[el.dataset.a]?.(el, ev); });
@@ -542,8 +602,9 @@ addEventListener('touchend', (ev) => { if (sx == null) return; const dx = ev.cha
 /* ================= start ================= */
 async function reload() {
   const d = await store.loadAll();
-  S.entries = new Map(d.entries.map((e) => [e.id, e])); S.foods = new Map(d.foods.map((f) => [f.id, f])); S.meals = new Map(d.meals.map((m) => [m.id, m])); S.kv = Object.fromEntries(d.kv.map((x) => [x.id, x.v]));
-  S.plate = kv('plate', []); for (const id of [...S.sel]) if (!S.entries.has(id)) S.sel.delete(id);
+  const fix = (f) => ({ ...f, n: padded(f.n) });
+  S.entries = new Map(d.entries.map((e) => [e.id, fix(e)])); S.foods = new Map(d.foods.map((f) => [f.id, fix(f)])); S.meals = new Map(d.meals.map((m) => [m.id, { ...m, items: m.items.map(fix) }])); S.kv = Object.fromEntries(d.kv.map((x) => [x.id, x.v]));
+  S.plate = kv('plate', []).map(fix); lastMod = [...S.entries.values()].reduce((m, e) => Math.max(m, e.mod ?? 0), 0); for (const id of [...S.sel]) if (!S.entries.has(id)) S.sel.delete(id);
 }
 async function loadDb() { S.usda = 'loading'; try { await F.loadUsda(); S.usda = 'ready'; } catch (e) { console.error(e); S.usda = 'failed'; renderDay(); } if (S.add) drawResults(); }
 let seenDay = C.dayOf(), seenHour = new Date().getHours();

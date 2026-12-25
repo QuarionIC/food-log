@@ -2,7 +2,9 @@
 // Header text is copied exactly, including the micro sign (U+00B5).
 // `nums` are USDA nutrient numbers, first match wins; `sum` adds whichever are present.
 // `off` is the Open Food Facts field and the factor from grams to this unit.
-export const NUTRIENTS = [
+// Fatty acid rules follow Cronometer's own figures for USDA foods: ALA, LA and AA stay blank when USDA
+// only has an undifferentiated value, while Omega-3 and Omega-6 still count it.
+const VISIBLE = [
   { key: 'kcal', col: 'Energy (kcal)', name: 'Energy', unit: 'kcal', group: 'General', nums: ['208'], off: ['energy-kcal', 1] },
   { key: 'alcohol', col: 'Alcohol (g)', name: 'Alcohol', unit: 'g', group: 'General', nums: ['221'] },
   { key: 'caffeine', col: 'Caffeine (mg)', name: 'Caffeine', unit: 'mg', group: 'General', nums: ['262'], off: ['caffeine', 1e3] },
@@ -46,12 +48,12 @@ export const NUTRIENTS = [
   { key: 'sat', col: 'Saturated (g)', name: 'Saturated', unit: 'g', group: 'Fats', nums: ['606'], off: ['saturated-fat', 1] },
   { key: 'trans', col: 'Trans-Fats (g)', name: 'Trans fats', unit: 'g', group: 'Fats', nums: ['605'], off: ['trans-fat', 1] },
   { key: 'omega3', col: 'Omega-3 (g)', name: 'Omega-3', unit: 'g', group: 'Fats', sum: [['851', '619'], ['627'], ['629'], ['631'], ['621'], ['852']], nums: [], off: ['omega-3-fat', 1] },
-  { key: 'ala', col: 'ALA (g)', name: 'ALA', unit: 'g', group: 'Fats', nums: ['851', '619'], off: ['alpha-linolenic-acid', 1] },
+  { key: 'ala', col: 'ALA (g)', name: 'ALA', unit: 'g', group: 'Fats', nums: ['851'], off: ['alpha-linolenic-acid', 1] },
   { key: 'dha', col: 'DHA (g)', name: 'DHA', unit: 'g', group: 'Fats', nums: ['621'], off: ['docosahexaenoic-acid', 1] },
   { key: 'epa', col: 'EPA (g)', name: 'EPA', unit: 'g', group: 'Fats', nums: ['629'], off: ['eicosapentaenoic-acid', 1] },
-  { key: 'omega6', col: 'Omega-6 (g)', name: 'Omega-6', unit: 'g', group: 'Fats', sum: [['675', '618'], ['685'], ['672'], ['853', '689'], ['855', '620'], ['858']], nums: [], off: ['omega-6-fat', 1] },
-  { key: 'aa', col: 'AA (g)', name: 'AA', unit: 'g', group: 'Fats', nums: ['855', '620'], off: ['arachidonic-acid', 1] },
-  { key: 'la', col: 'LA (g)', name: 'LA', unit: 'g', group: 'Fats', nums: ['675', '618'], off: ['linoleic-acid', 1] },
+  { key: 'omega6', col: 'Omega-6 (g)', name: 'Omega-6', unit: 'g', group: 'Fats', sum: [['675', '618'], ['685'], ['672'], ['853'], ['855']], nums: [], off: ['omega-6-fat', 1] },
+  { key: 'aa', col: 'AA (g)', name: 'AA', unit: 'g', group: 'Fats', nums: ['855'], off: ['arachidonic-acid', 1] },
+  { key: 'la', col: 'LA (g)', name: 'LA', unit: 'g', group: 'Fats', nums: ['675'], off: ['linoleic-acid', 1] },
   { key: 'cystine', col: 'Cystine (g)', name: 'Cystine', unit: 'g', group: 'Protein', nums: ['507'] },
   { key: 'histidine', col: 'Histidine (g)', name: 'Histidine', unit: 'g', group: 'Protein', nums: ['512'] },
   { key: 'isoleucine', col: 'Isoleucine (g)', name: 'Isoleucine', unit: 'g', group: 'Protein', nums: ['503'] },
@@ -65,18 +67,58 @@ export const NUTRIENTS = [
   { key: 'tyrosine', col: 'Tyrosine (g)', name: 'Tyrosine', unit: 'g', group: 'Protein', nums: ['509'] },
   { key: 'valine', col: 'Valine (g)', name: 'Valine', unit: 'g', group: 'Protein', nums: ['510'] },
 ];
+// Nutrients Cronometer tracks but hides by default. They are exported when the person's own file has them.
+const HIDDEN = [
+  { key: 'ash', col: 'Ash (g)', name: 'Ash', unit: 'g', group: 'General', nums: ['207'] },
+  { key: 'bhb', col: 'Beta-Hydroxybutyrate (g)', name: 'Beta-Hydroxybutyrate', unit: 'g', group: 'General', nums: [] },
+  { key: 'allulose', col: 'Allulose (g)', name: 'Allulose', unit: 'g', group: 'Carbohydrates', nums: [] },
+  { key: 'fructose', col: 'Fructose (g)', name: 'Fructose', unit: 'g', group: 'Carbohydrates', nums: ['212'], off: ['fructose', 1] },
+  { key: 'galactose', col: 'Galactose (g)', name: 'Galactose', unit: 'g', group: 'Carbohydrates', nums: ['287'] },
+  { key: 'glucose', col: 'Glucose (g)', name: 'Glucose', unit: 'g', group: 'Carbohydrates', nums: ['211'], off: ['glucose', 1] },
+  { key: 'lactose', col: 'Lactose (g)', name: 'Lactose', unit: 'g', group: 'Carbohydrates', nums: ['213'], off: ['lactose', 1] },
+  { key: 'maltose', col: 'Maltose (g)', name: 'Maltose', unit: 'g', group: 'Carbohydrates', nums: ['214'], off: ['maltose', 1] },
+  { key: 'sucrose', col: 'Sucrose (g)', name: 'Sucrose', unit: 'g', group: 'Carbohydrates', nums: ['210'], off: ['sucrose', 1] },
+  { key: 'sugarAlcohol', col: 'Sugar Alcohol (g)', name: 'Sugar Alcohol', unit: 'g', group: 'Carbohydrates', nums: ['299'], off: ['polyols', 1] },
+  { key: 'phytosterol', col: 'Phytosterol (mg)', name: 'Phytosterol', unit: 'mg', group: 'Fats', nums: ['636'] },
+  { key: 'alanine', col: 'Alanine (g)', name: 'Alanine', unit: 'g', group: 'Protein', nums: ['513'] },
+  { key: 'arginine', col: 'Arginine (g)', name: 'Arginine', unit: 'g', group: 'Protein', nums: ['511'] },
+  { key: 'aspartic', col: 'Aspartic acid (g)', name: 'Aspartic acid', unit: 'g', group: 'Protein', nums: ['514'] },
+  { key: 'glutamic', col: 'Glutamic acid (g)', name: 'Glutamic acid', unit: 'g', group: 'Protein', nums: ['515'] },
+  { key: 'glycine', col: 'Glycine (g)', name: 'Glycine', unit: 'g', group: 'Protein', nums: ['516'] },
+  { key: 'hydroxyproline', col: 'Hydroxyproline (g)', name: 'Hydroxyproline', unit: 'g', group: 'Protein', nums: ['521'] },
+  { key: 'proline', col: 'Proline (g)', name: 'Proline', unit: 'g', group: 'Protein', nums: ['517'] },
+  { key: 'serine', col: 'Serine (g)', name: 'Serine', unit: 'g', group: 'Protein', nums: ['518'] },
+  { key: 'biotin', col: 'Biotin (\u00b5g)', name: 'Biotin', unit: '\u00b5g', group: 'Vitamins', nums: ['416'], off: ['biotin', 1e6] },
+  { key: 'choline', col: 'Choline (mg)', name: 'Choline', unit: 'mg', group: 'Vitamins', nums: ['421'], off: ['choline', 1e3] },
+  { key: 'alphaCarotene', col: 'Alpha-carotene (\u00b5g)', name: 'Alpha-carotene', unit: '\u00b5g', group: 'Vitamins', nums: ['322'] },
+  { key: 'betaCarotene', col: 'Beta-carotene (\u00b5g)', name: 'Beta-carotene', unit: '\u00b5g', group: 'Vitamins', nums: ['321'], off: ['beta-carotene', 1e6] },
+  { key: 'cryptoxanthin', col: 'Beta-cryptoxanthin (\u00b5g)', name: 'Beta-cryptoxanthin', unit: '\u00b5g', group: 'Vitamins', nums: ['334'] },
+  { key: 'lutein', col: 'Lutein+Zeaxanthin (\u00b5g)', name: 'Lutein+Zeaxanthin', unit: '\u00b5g', group: 'Vitamins', nums: ['338'] },
+  { key: 'lycopene', col: 'Lycopene (\u00b5g)', name: 'Lycopene', unit: '\u00b5g', group: 'Vitamins', nums: ['337'] },
+  { key: 'retinol', col: 'Retinol (\u00b5g)', name: 'Retinol', unit: '\u00b5g', group: 'Vitamins', nums: ['319'] },
+  { key: 'vitAiu', col: 'Vitamin A (IU)', name: 'Vitamin A (IU)', unit: 'IU', group: 'Vitamins', nums: ['318'] },
+  { key: 'betaTocopherol', col: 'Beta Tocopherol (mg)', name: 'Beta Tocopherol', unit: 'mg', group: 'Vitamins', nums: ['341'] },
+  { key: 'deltaTocopherol', col: 'Delta Tocopherol (mg)', name: 'Delta Tocopherol', unit: 'mg', group: 'Vitamins', nums: ['343'] },
+  { key: 'gammaTocopherol', col: 'Gamma Tocopherol (mg)', name: 'Gamma Tocopherol', unit: 'mg', group: 'Vitamins', nums: ['342'] },
+  { key: 'chromium', col: 'Chromium (\u00b5g)', name: 'Chromium', unit: '\u00b5g', group: 'Minerals', nums: ['310'], off: ['chromium', 1e6] },
+  { key: 'fluoride', col: 'Fluoride (\u00b5g)', name: 'Fluoride', unit: '\u00b5g', group: 'Minerals', nums: ['313'], off: ['fluoride', 1e6] },
+  { key: 'iodine', col: 'Iodine (\u00b5g)', name: 'Iodine', unit: '\u00b5g', group: 'Minerals', nums: ['314'], off: ['iodine', 1e6] },
+  { key: 'molybdenum', col: 'Molybdenum (\u00b5g)', name: 'Molybdenum', unit: '\u00b5g', group: 'Minerals', nums: ['316'], off: ['molybdenum', 1e6] },
+];
 
+export const NUTRIENTS = [...VISIBLE, ...HIDDEN];
 export const N = NUTRIENTS.length;
+export const NV = VISIBLE.length; // the first NV are the standard export columns, in order
 export const IDX = Object.fromEntries(NUTRIENTS.map((x, i) => [x.key, i]));
 export const GROUP_ORDER = ['General', 'Carbohydrates', 'Fats', 'Protein', 'Vitamins', 'Minerals'];
 
 const has = (v) => typeof v === 'number' && Number.isFinite(v);
 const tidy = (v) => (v == null ? null : Number(v.toPrecision(7)));
 
-/** Net carbs are carbs minus fiber, never below zero; unknown when carbs are unknown. */
+/** Cronometer's default: total carbs minus fiber minus sugar alcohols. Never below zero; unknown when carbs are unknown. */
 export function withNetCarbs(n) {
   const c = n[IDX.carbs];
-  n[IDX.netCarbs] = has(c) ? tidy(Math.max(0, c - (has(n[IDX.fiber]) ? n[IDX.fiber] : 0))) : null;
+  n[IDX.netCarbs] = has(c) ? tidy(Math.max(0, c - (has(n[IDX.fiber]) ? n[IDX.fiber] : 0) - (has(n[IDX.sugarAlcohol]) ? n[IDX.sugarAlcohol] : 0))) : null;
   return n;
 }
 
@@ -113,3 +155,12 @@ export function fromOff(nut) {
   }
   return withNetCarbs(n);
 }
+
+/** Older records hold fewer nutrients; the new ones are simply unknown for them. */
+export const padded = (n) => (n.length >= N ? n : [...n, ...new Array(N - n.length).fill(null)]);
+
+const norm = (s) => String(s).replace(/\u03bc/g, '\u00b5').replace(/\s+/g, ' ').trim().toLowerCase();
+const BY_COL = new Map(NUTRIENTS.map((d, i) => [norm(d.col), [i, 1]]));
+BY_COL.set('energy (kj)', [IDX.kcal, 4.184]); BY_COL.set('kilojoules (kj)', [IDX.kcal, 4.184]); BY_COL.set('vitamin d (\u00b5g)', [IDX.vitD, 1 / 40]);
+/** A column heading from any Cronometer file -> [nutrient index, factor], or null. */
+export const columnOf = (heading) => BY_COL.get(norm(heading)) ?? null;

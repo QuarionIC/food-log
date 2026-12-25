@@ -1,5 +1,5 @@
 // Offline support. tools/stamp.mjs rewrites VERSION from the files' contents, so every release gets a clean cache.
-const VERSION = '665385cd1640';
+const VERSION = '73dd48725bba';
 const FILES = ['./', 'index.html', 'style.css', 'manifest.webmanifest', 'js/app.js', 'js/core.js', 'js/foods.js', 'js/nutrients.js', 'js/store.js', 'data/foods.json', 'vendor/zxing.min.js', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 const CACHE = `food-log-${VERSION}`;
 self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' }))))));

@@ -113,8 +113,57 @@ test('Open Food Facts units: grams to mg, \u00b5g and IU', () => {
 test('omega-3 sums its parts and does not count ALA twice', () => {
   const n = fromUsda({ 851: 2, 619: 2.1, 629: 0.3, 621: 0.5, 675: 4, 618: 4.2 });
   assert.equal(n[IDX.omega3], 2.8); assert.equal(n[IDX.ala], 2); assert.equal(n[IDX.la], 4); assert.equal(n[IDX.omega6], 4);
+  const u = fromUsda({ 619: 2.1, 618: 4.2, 620: 0.5 }); // only undifferentiated values: counted in the totals, not claimed as ALA, LA or AA
+  assert.equal(u[IDX.omega3], 2.1); assert.equal(u[IDX.omega6], 4.2); assert.equal(u[IDX.ala], null); assert.equal(u[IDX.la], null); assert.equal(u[IDX.aa], null);
 });
-test('a damaged backup is refused, a good one passes', () => {
-  const good = { app: 'food-log', entries: [entry(usda(16015))] }; assert.equal(C.validateBackup(JSON.parse(JSON.stringify(good))).entries.length, 1);
-  for (const bad of [null, {}, { app: 'x', entries: [] }, { app: 'food-log', entries: [{ ...good.entries[0], n: [1] }] }, { app: 'food-log', entries: [{ ...good.entries[0], day: '2026-13-01' }] }, { app: 'food-log', entries: [{ ...good.entries[0], qty: 0 }] }]) assert.throws(() => C.validateBackup(bad));
+const PAGE = 'Energy 11453.40|Ash 105.18|Water 1049.52|Sugars 13.61|Galactose 2.84|Glucose 7.37|Lactose 3.40|Fat 944.34|Monounsaturated 262.12|Polyunsaturated 40.29|Omega-3 4.03|ALA -|DHA 0.03|EPA 0.28|Omega-6 33.40|AA -|LA -|Saturated 534.88|Trans-Fats 26.00|Cholesterol 2806.65|Protein 648.36|Cystine 3.49|Leucine 54.97|Lysine 29.06|Tryptophan 15.51|B1 (Thiamine) 0.82|B2 (Riboflavin) 12.13|B12 (Cobalamin) 31.19|Choline 467.78|Folate 765.45|Vitamin A 9355.50|Beta-carotene 2409.75|Retinol 9355.50|Vitamin D 680.40|Vitamin E 20.13|Vitamin K 68.04|Calcium 20128.50|Copper 0.85|Fluoride 989.42|Iron 3.97|Magnesium 765.45|Phosphorus 12899.25|Potassium 2154.60|Selenium 807.98|Sodium 18512.55|Zinc 103.19|Carbs 87.60';
+test('numbers equal the ones Cronometer publishes for the same USDA food (cheddar, 100 oz)', () => {
+  const n = C.nutrientsOf(entry(usda(1009), { qty: 100, unit: 'oz', mult: 0.2835 }));
+  for (const [, name, v] of PAGE.split('|').map((x) => /^(.*) (\S+)$/.exec(x))) { const i = NUTRIENTS.findIndex((d) => d.col.startsWith(`${name} (`)); assert.equal(C.fmt2(n[i]), v === '-' ? '' : v, name); }
+});
+test('net carbs subtract fiber and sugar alcohols, as Cronometer does by default', () => { const n = fromOff({ 'energy-kcal_100g': 200, carbohydrates_100g: 60, fiber_100g: 10, polyols_100g: 25 }); assert.equal(n[IDX.netCarbs], 25); });
+
+const week = [entry(usda(16015), { min: 500 }), entry(usda(20137), { min: 780 }), entry(usda(16126), { min: 1185, day: '2026-12-21' })];
+const roundTrip = (file, o = {}) => { const L = C.learnLayout(file); return L; };
+test('copying the layout of a file reproduces that file exactly', () => {
+  const std = [C.servingsCsv(week, '2026-12-20', '2026-12-21'), C.servingsCsv(week, '2026-12-20', '2026-12-21', { nutrients: false })];
+  for (const [f, nutrients] of [[std[0], true], [std[1], false]]) { const { layout, kind } = roundTrip(f); assert.equal(kind, 'servings'); assert.equal(C.servingsCsv(week, '2026-12-20', '2026-12-21', { layout, nutrients }), f); }
+  for (const groups of [false, true]) { const f = C.dailyCsv(week, '2026-12-20', '2026-12-21', { groups }), { layout, kind } = roundTrip(f); assert.equal(kind, 'daily'); assert.equal(C.dailyCsv(week, '2026-12-20', '2026-12-21', { groups, layout }), f); }
+});
+test('other account settings: US dates, 24-hour clock, extra and reordered nutrients, renamed meals', () => {
+  const own = 'Day,Time,Group,Food Name,Amount,Energy (kcal),Choline (mg),Biotin (\u00b5g),Protein (g),Mystery (g),Category\r\n12/9/2026,08:15 ,"Meal 1","Oats","1.00 cup",300.00,1.00,,10.00,1.00,"Cereal"\r\n12/20/2026,18:05 ,"Post-workout","Rice","1.00 cup",200.00,1.00,,4.00,1.00,"Grains"\r\n';
+  const { layout, groups, unknown, ambiguous } = C.learnLayout(own); assert.deepEqual(groups, ['Meal 1', 'Post-workout']); assert.deepEqual(unknown, ['Mystery (g)']); assert.equal(ambiguous, false);
+  const out = C.servingsCsv([{ ...week[0], day: '2026-12-09', group: 'Meal 1' }], '2026-12-01', '2026-12-31', { layout });
+  assert.equal(out, 'Day,Time,Group,Food Name,Amount,Energy (kcal),Choline (mg),Biotin (\u00b5g),Protein (g),Mystery (g),Category\r\n12/9/2026,08:20 ,"Meal 1","Beans, black, mature seeds, cooked, boiled, without salt","1.00 cup",227.04,56.07,,15.24,,"Legumes and Legume Products"\r\n');
+  assert.deepEqual(C.checkExport([{ ...week[0], day: '2026-12-09' }], '2026-12-01', '2026-12-31', { servings: out, layout }), []);
+  const eu = C.learnLayout('Date,Group,Energy (kJ),Protein (g),Completed\n25/09/2026,Breakfast,100.00,1.00,true\n25/09/2026,Total,100.00,1.00,true\n'); assert.deepEqual(eu.layout.date, { order: 'DMY', sep: '/', pad: true }); assert.deepEqual(eu.groups, ['Breakfast']);
+  assert.equal(C.dailyCsv(week.slice(0, 1), '2026-12-20', '2026-12-20', { layout: eu.layout }), 'Date,Energy (kJ),Protein (g),Completed\n20/12/2026,949.94,15.24,false\n');
+  assert.equal(C.learnLayout('Date,Energy (kcal),Completed\n9/4/2026,1.00,true\n').ambiguous, true);
+  for (const bad of ['', 'a,b\n1,2\n', 'Date,Weight\n2026-01-01,80\n', '{"x":1}']) assert.throws(() => C.learnLayout(bad), /Cronometer/);
+});
+test('renamed meals are matched by name, then by the time they are logged', () => {
+  const { groupTimes } = C.learnLayout('Day,Time,Group,Food Name,Amount,Category\n2026-12-20,8:00 AM,"Meal 1","X","1.00 g","Y"\n2026-12-20,12:10 AM,"Late","X","1.00 g","Y"\n2026-12-21,7:40 AM,"Meal 1","X","1.00 g","Y"\n2026-12-20,1:00 PM,"LUNCH","X","1.00 g","Y"\n2026-12-20,,"Extra","X","1.00 g","Y"\n'); assert.deepEqual(groupTimes, { 'Meal 1': 480, Late: 10, LUNCH: 780 });
+  const f = C.fitMeals(['Meal 1', 'LUNCH', 'Dinner', 'Late', 'Extra'], groupTimes); assert.deepEqual(f.bounds.map((x) => x[1]), ['Meal 1', 'LUNCH', 'Snacks', 'Dinner', 'Late']); assert.deepEqual(f.unplaced, ['Extra']);
+  assert.deepEqual(C.fitMeals(['Breakfast', 'Dinner'], {}).bounds, C.DEFAULT_BOUNDS);
+});
+test('a bare servings file from the account can still carry nutrients when asked', () => { const { layout } = C.learnLayout('Day,Time,Group,Food Name,Amount,Category\n2026-12-20,8:00 AM,"Breakfast","X","1.00 g","Y"\n'); assert.equal(C.headings('servings', { layout, nutrients: true }).join(), C.headings('servings').join()); assert.equal(C.headings('servings', { layout, nutrients: false }).join(), 'Day,Time,Group,Food Name,Amount,Category'); });
+
+const state = (o = {}) => ({ entries: [], foods: [], meals: [], kv: {}, gone: {}, ...o });
+test('the log file holds everything, stores each food once, and reads back identically', () => {
+  const es = Array.from({ length: 300 }, (_, i) => entry(usda([16015, 20137, 16126][i % 3]), { day: C.addDays('2026-01-01', i), min: i * 4, mod: 1000 + i, barcode: '' })), full = state({ entries: es, foods: [{ id: 'custom:1', src: 'custom:1', name: 'P', n: usda(16015).n, portions: [['g', 0.01]], mod: 5 }], meals: [{ id: 'm', name: 'M', items: [usda(16015)], mod: 6 }], kv: { goals: { protein: { min: 1 } } }, gone: { z: 9 } });
+  const text = C.packLog(full), back = C.unpackLog(text); assert.equal(JSON.parse(text).foods.length, 3); assert.ok(text.length < 80000, String(text.length));
+  assert.deepEqual(back.entries.map((e) => [e.id, e.day, e.min, e.qty, e.unit, e.name, C.nutrientsOf(e)]), [...es].sort(C.byTime).map((e) => [e.id, e.day, e.min, e.qty, e.unit, e.name, C.nutrientsOf(e)])); assert.deepEqual([back.foods, back.meals, back.kv, back.gone], [full.foods, full.meals, full.kv, full.gone]);
+  assert.equal(C.servingsCsv(back.entries, '2026-01-01', '2026-12-31'), C.servingsCsv(es, '2026-01-01', '2026-12-31'));
+});
+test('a damaged or foreign file changes nothing', () => {
+  const good = JSON.parse(C.packLog(state({ entries: week.map((e) => ({ ...e, mod: 1 })) }))), edit = (fn) => { const d = structuredClone(good); fn(d); return JSON.stringify(d); };
+  for (const t of ['', 'x', '{}', '[]', 'null', edit((d) => { d.entries[0].day = '2026-13-01'; }), edit((d) => { d.entries[1].qty = 0; }), edit((d) => { d.entries[2].food = 99; }), edit((d) => { d.foods[0].n[0] = 'a'; }), C.packLog(state({ entries: week })).slice(0, -40)]) assert.throws(() => C.unpackLog(t));
+  const shuffled = edit((d) => { d.nutrients.reverse(); d.foods.forEach((f) => f.n.reverse()); }); assert.deepEqual(C.unpackLog(shuffled).entries[0].n, C.unpackLog(JSON.stringify(good)).entries[0].n);
+});
+test('combining two copies: newest wins, deletions stick, nothing is lost, and order doesn\u2019t matter', () => {
+  const e = (id, mod, qty = 1) => ({ ...week[0], id, mod, qty }), ids = (s) => s.entries.map((x) => `${x.id}:${x.qty}`).sort().join();
+  const a = state({ entries: [e('1', 10), e('2', 50, 5), e('4', 5)], gone: { 3: 100 } }), b = state({ entries: [e('1', 20, 2), e('2', 40, 4), e('3', 90), e('5', 1)], gone: { 4: 6 } });
+  assert.equal(ids(C.mergeLogs(a, b)), '1:2,2:5,5:1'); assert.equal(ids(C.mergeLogs(b, a)), '1:2,2:5,5:1');
+  assert.equal(ids(C.mergeLogs(state({ entries: [e('3', 200, 9)] }), a)), '1:1,2:5,3:9,4:1'); // brought back after being deleted
+  const m = C.mergeLogs(a, b); assert.equal(ids(C.mergeLogs(m, b)), ids(m)); assert.equal(ids(C.mergeLogs(m, m)), ids(m));
 });

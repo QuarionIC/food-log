@@ -1,5 +1,5 @@
 // Pure logic: dates, amounts, totals and the Cronometer-format CSV files. No DOM, no storage.
-import { NUTRIENTS, N, IDX } from './nutrients.js';
+import { NUTRIENTS, N, NV, IDX, columnOf, padded } from './nutrients.js';
 
 /* ---------- dates and times (always the phone's local calendar day) ---------- */
 const p2 = (x) => String(x).padStart(2, '0');
@@ -52,6 +52,15 @@ export function groupAt(min, bounds = DEFAULT_BOUNDS) {
 }
 export const groupOf = (e, bounds) => e.group || groupAt(e.min, bounds);
 
+/** Fits the person's own meal names onto the time slots: same or similar name first, then by when they usually log it. */
+export function fitMeals(names, times, bounds = DEFAULT_BOUNDS) {
+  const like = (x) => names.find((y) => y.toLowerCase() === x.toLowerCase()) ?? names.find((y) => y.toLowerCase().slice(0, 4) === x.toLowerCase().slice(0, 4));
+  const used = new Set(bounds.map(([, x]) => like(x)).filter(Boolean)), spare = names.filter((x) => !used.has(x));
+  const slot = (min) => { let i = bounds.length - 1; bounds.forEach(([t], k) => { if (min >= t) i = k; }); return i; };
+  const out = bounds.map(([t, x], i) => [t, like(x) ?? spare.find((y) => times[y] != null && slot(times[y]) === i) ?? x]);
+  return { bounds: out, unplaced: spare.filter((x) => !out.some((o) => o[1] === x)) };
+}
+
 /* ---------- copy, move, paste ---------- */
 /** Where an entry lands. target: {day} keeps its time of day; {day, hour} keeps its minutes; {day, min} sets both. */
 export function placed(e, target) {
@@ -77,26 +86,81 @@ export const csvName = (e) => {
 export const csvAmount = (e) => `${fmt2(e.qty)} ${cleanName(e.unit) || 'serving'}`;
 const inRange = (entries, from, to) => entries.filter((e) => e.day >= from && e.day <= to).sort(byTime);
 
+/* A layout says how the files are written. STANDARD is Cronometer's default; learnLayout() copies the person's own file. */
+export const STANDARD = { columns: null, bare: false, date: { order: 'YMD', sep: '-', pad: true }, clock: 12, quoteText: true, quoteAll: false, eol: '\n', bom: false };
+export function fmtDate(day, f = STANDARD.date) { const [Y, M, D] = day.split('-'), n = (x) => (f.pad ? x : String(+x)); return [...f.order].map((c) => (c === 'Y' ? Y : n(c === 'M' ? M : D))).join(f.sep); }
+export const fmtTime = (min, clock = 12) => (clock === 12 ? time12(min) : clock === '24 ' ? `${time24(min)} ` : time24(min));
+const STD_COLS = NUTRIENTS.slice(0, NV).map((x) => x.col);
+/** Column headings for a file. kind: 'servings' or 'daily'. */
+export function headings(kind, { nutrients = true, groups = false, layout = STANDARD } = {}) {
+  const own = layout[kind];
+  if (kind === 'servings') {
+    if (!own) return ['Day', 'Time', 'Group', 'Food Name', 'Amount', ...(nutrients ? STD_COLS : []), 'Category'];
+    const has = own.some((h) => columnOf(h));
+    if (nutrients && !has) { const at = own.findIndex((h) => /^category$/i.test(h)), cols = (layout.daily ?? STD_COLS).filter((h) => columnOf(h)); return at < 0 ? [...own, ...cols] : [...own.slice(0, at), ...cols, ...own.slice(at)]; }
+    return nutrients ? own : own.filter((h) => !columnOf(h));
+  }
+  const base = own ?? ['Date', ...STD_COLS, 'Completed'], at = base.findIndex((h) => /^group$/i.test(h));
+  if (groups) return at >= 0 ? base : [base[0], 'Group', ...base.slice(1)];
+  return at >= 0 ? base.filter((h, i) => i !== at) : base;
+}
+const TEXT = /^(group|food name|amount|category)$/i;
+function toCsv(head, rows, layout, quoteText) {
+  const line = (cells, isHead) => cells.map((c, i) => (!isHead && c !== '' && (layout.quoteAll || (quoteText && TEXT.test(head[i]))) ? q(c) : /[",\n\r]/.test(c) ? q(c) : c)).join(',');
+  return (layout.bom ? '\ufeff' : '') + [line(head, true), ...rows.map((r) => line(r))].join(layout.eol) + layout.eol;
+}
+const nutrientCell = (h, n) => { const c = columnOf(h); return c && n[c[0]] != null ? fmt2(n[c[0]] * c[1]) : ''; };
+
 /** "Export Food & Recipe Entries" (servings.csv). nutrients:false gives the bare file Cronometer has produced since mid-2026. */
-export function servingsCsv(entries, from, to, { nutrients = true, bounds } = {}) {
-  const head = ['Day', 'Time', 'Group', 'Food Name', 'Amount', ...(nutrients ? NUTRIENTS.map((x) => x.col) : []), 'Category'];
-  const rows = inRange(entries, from, to).map((e) => [
-    e.day, time12(e.min), q(groupOf(e, bounds)), q(csvName(e)), q(csvAmount(e)),
-    ...(nutrients ? nutrientsOf(e).map(fmt2) : []), q(e.cat || 'Custom')].join(','));
-  return [head.join(','), ...rows].join('\n') + '\n';
+export function servingsCsv(entries, from, to, { nutrients = true, bounds, layout = STANDARD } = {}) {
+  const head = headings('servings', { nutrients, layout });
+  const rows = inRange(entries, from, to).map((e) => {
+    const n = nutrientsOf(e), fixed = { day: fmtDate(e.day, layout.date), date: fmtDate(e.day, layout.date), time: fmtTime(e.min, layout.clock), group: groupOf(e, bounds), 'food name': csvName(e), amount: csvAmount(e), category: e.cat || 'Custom' };
+    return head.map((h) => fixed[h.toLowerCase()] ?? nutrientCell(h, n));
+  });
+  return toCsv(head, rows, layout, layout.quoteText);
 }
 
 /** "Export Daily Nutrition" (dailysummary.csv). Days with nothing logged are left out so they can't drag averages down. */
-export function dailyCsv(entries, from, to, { groups = false, completed = {}, bounds } = {}) {
-  const head = ['Date', ...(groups ? ['Group'] : []), ...NUTRIENTS.map((x) => x.col), 'Completed'];
-  const rows = [], days = new Map();
+export function dailyCsv(entries, from, to, { groups = false, completed = {}, bounds, names = GROUPS, layout = STANDARD } = {}) {
+  const head = headings('daily', { groups, layout }), rows = [], days = new Map();
   for (const e of inRange(entries, from, to)) (days.get(e.day) ?? days.set(e.day, []).get(e.day)).push(e);
   for (const [day, list] of days) {
-    const line = (g, es) => rows.push([day, ...(groups ? [g] : []), ...sumNutrients(es).total.map(fmt2), completed[day] ? 'true' : 'false'].join(','));
-    if (groups) for (const g of GROUPS) { const es = list.filter((e) => groupOf(e, bounds) === g); if (es.length) line(g, es); }
+    const line = (g, es) => { const n = sumNutrients(es).total, fixed = { day: fmtDate(day, layout.date), date: fmtDate(day, layout.date), group: g, completed: completed[day] ? 'true' : 'false' }; rows.push(head.map((h) => fixed[h.toLowerCase()] ?? nutrientCell(h, n))); };
+    if (groups) { const all = [...new Set([...names, ...list.map((e) => groupOf(e, bounds))])]; for (const g of all) { const es = list.filter((e) => groupOf(e, bounds) === g); if (es.length) line(g, es); } }
     line('Total', list);
   }
-  return [head.join(','), ...rows].join('\n') + '\n';
+  return toCsv(head, rows, layout, false);
+}
+
+/** Copies the layout (never the contents) of a file exported from the person's own Cronometer account. */
+export function learnLayout(text, base = {}) {
+  const out = { ...STANDARD, ...base }, bom = text.charCodeAt(0) === 0xfeff, body = bom ? text.slice(1) : text;
+  const [head, ...rows] = parseCsv(body); const low = (head ?? []).map((h) => h.trim().toLowerCase());
+  const at = (h) => low.indexOf(h), kind = at('food name') >= 0 && at('day') >= 0 ? 'servings' : at('food name') < 0 && (at('date') >= 0 || at('day') >= 0) && head.some((h) => columnOf(h)) ? 'daily' : null;
+  if (!kind) throw new Error('This isn\u2019t a Food & Recipe Entries or Daily Nutrition file from Cronometer.');
+  out[kind] = head.map((h) => h.trim()); out.bom = bom; out.eol = /\r\n/.test(body) ? '\r\n' : '\n';
+  const col = (i) => rows.map((r) => r[i] ?? '').filter((c) => c.trim() !== '');
+  const dates = col(at('day') >= 0 ? at('day') : at('date')).map((d) => /^(\d{1,4})([-/. ])(\d{1,2})\2(\d{1,4})$/.exec(d.trim())).filter(Boolean);
+  let ambiguous = false;
+  if (dates.length) {
+    const parts = dates.map((m) => [m[1], m[3], m[4]]), sep = dates[0][2], all = parts.flat();
+    const pad = all.some((x) => x.length === 1) ? false : all.some((x) => x.length === 2 && x[0] === '0') || parts[0][0].length === 4 || sep !== '/';
+    if (parts[0][0].length === 4) out.date = { order: 'YMD', sep, pad };
+    else { const dayFirst = parts.some((p) => +p[0] > 12), monthFirst = parts.some((p) => +p[1] > 12); ambiguous = !dayFirst && !monthFirst; out.date = { order: dayFirst ? 'DMY' : 'MDY', sep, pad }; }
+  }
+  if (kind === 'servings') {
+    const t = at('time') >= 0 ? rows.map((r) => r[at('time')] ?? '').filter((c) => c.trim()) : [];
+    if (t.length) out.clock = t.some((x) => /[ap]\.?m/i.test(x)) ? 12 : /\s$/.test(t[0]) ? '24 ' : 24;
+    // Quoting: look at the raw first data line. "Everything quoted" shows as a quoted date.
+    const first = body.slice(body.search(/\n/) + 1); out.quoteAll = first.startsWith('"');
+    const g = rows[0]?.[at('group')], f = rows[0]?.[at('food name')]; if (g) out.quoteText = first.includes(`"${g}"`) || (!!f && !/[",]/.test(f) && first.includes(`"${f}"`));
+  }
+  const gi = at('group'), groups = gi < 0 ? [] : [...new Set(col(gi).map((g) => g.trim()))].filter((g) => !(kind === 'daily' && /^total$/i.test(g)));
+  // Typical time of day per meal, so renamed meals can be matched to the clock.
+  const times = {}; if (kind === 'servings' && gi >= 0 && at('time') >= 0) for (const row of rows) { const m = /^(\d{1,2}):(\d{2})\s*([ap])?/i.exec((row[at('time')] ?? '').trim()), g = (row[gi] ?? '').trim(); if (m && g) (times[g] ??= []).push(((m[3] ? (+m[1] % 12) + (/p/i.test(m[3]) ? 12 : 0) : +m[1]) * 60) + +m[2]); }
+  const groupTimes = Object.fromEntries(Object.entries(times).map(([g, t]) => [g, t.sort((a, b) => a - b)[Math.floor(t.length / 2)]]));
+  return { layout: out, kind, groups, groupTimes, ambiguous, columns: head.length, unknown: out[kind].filter((h) => !columnOf(h) && !/^(day|date|time|group|food name|amount|category|completed)$/i.test(h)) };
 }
 
 export function parseCsv(text) {
@@ -114,40 +178,56 @@ export function parseCsv(text) {
 }
 
 /** Reads the finished files back and compares them with the log. Returns a list of problems (empty = good). */
-export function checkExport(entries, from, to, { servings, daily, nutrients = true, groups = false }) {
-  const bad = [], list = inRange(entries, from, to);
-  const near = (cell, want, tol) => (want == null ? cell === '' : cell !== '' && Math.abs(Number(cell) - want) <= tol);
+export function checkExport(entries, from, to, { servings, daily, groups = false, layout = STANDARD }) {
+  const bad = [], list = inRange(entries, from, to), days = [...new Set(list.map((e) => e.day))];
+  const compare = (head, r, n, who) => head.forEach((h, i) => { const c = columnOf(h); if (!c) return; const v = n[c[0]], want = v == null ? null : v * c[1]; if (want == null ? r[i] !== '' : r[i] === '' || Math.abs(Number(r[i]) - want) > 0.00501) bad.push(`${who}: ${h}`); });
+  const read = (text, name) => { const [head, ...rows] = parseCsv(text.replace(/^\ufeff/, '')); rows.forEach((r, k) => { if (r.length !== head.length) bad.push(`${name} row ${k + 2} has ${r.length} cells, expected ${head.length}`); }); return [head, rows, (h) => head.findIndex((x) => x.toLowerCase() === h)]; };
   if (servings != null) {
-    const [head, ...rows] = parseCsv(servings);
+    const [head, rows, at] = read(servings, 'servings.csv');
     if (rows.length !== list.length) bad.push(`servings.csv has ${rows.length} rows for ${list.length} foods`);
-    rows.forEach((r, k) => {
-      const e = list[k]; if (!e) return;
-      if (r.length !== head.length) bad.push(`servings.csv row ${k + 2} has ${r.length} cells, expected ${head.length}`);
-      if (r[0] !== e.day || r[3] !== csvName(e)) bad.push(`servings.csv row ${k + 2} is not ${e.day} ${e.name}`);
-      if (nutrients) nutrientsOf(e).forEach((v, i) => { if (!near(r[5 + i], v, 0.00501)) bad.push(`${e.day} ${e.name}: ${NUTRIENTS[i].col}`); });
-    });
+    rows.forEach((r, k) => { const e = list[k]; if (!e) return; if (r[Math.max(at('day'), at('date'))] !== fmtDate(e.day, layout.date) || r[at('food name')] !== csvName(e)) bad.push(`servings.csv row ${k + 2} is not ${e.day} ${e.name}`); compare(head, r, nutrientsOf(e), `${e.day} ${e.name}`); });
   }
   if (daily != null) {
-    const [head, ...rows] = parseCsv(daily), off = groups ? 2 : 1, days = [...new Set(list.map((e) => e.day))];
-    const totals = groups ? rows.filter((r) => r[1] === 'Total') : rows;
+    const [head, rows, at] = read(daily, 'dailysummary.csv'), totals = groups ? rows.filter((r) => r[at('group')] === 'Total') : rows;
     if (totals.length !== days.length) bad.push(`dailysummary.csv covers ${totals.length} of ${days.length} days`);
-    totals.forEach((r, k) => {
-      if (r.length !== head.length) bad.push(`dailysummary.csv row for ${r[0]} has ${r.length} cells, expected ${head.length}`);
-      if (r[0] !== days[k]) bad.push(`dailysummary.csv is missing ${days[k]}`);
-      sumNutrients(list.filter((e) => e.day === days[k])).total.forEach((v, i) => { if (!near(r[off + i], v, 0.00501)) bad.push(`${days[k]} total: ${NUTRIENTS[i].col}`); });
-    });
+    totals.forEach((r, k) => { if (r[Math.max(at('day'), at('date'))] !== fmtDate(days[k] ?? '0-0-0', layout.date)) bad.push(`dailysummary.csv is missing ${days[k]}`); compare(head, r, sumNutrients(list.filter((e) => e.day === days[k])).total, `${days[k]} total`); });
   }
   return bad;
 }
 
-/* ---------- backup ---------- */
-export function validateBackup(d) {
-  if (!d || d.app !== 'food-log' || !Array.isArray(d.entries)) throw new Error('This isn\u2019t a food log backup file.');
-  const ok = (e) => e && typeof e.id === 'string' && isDay(e.day) && Number.isInteger(e.min) && e.min >= 0 && e.min < 1440 &&
-    typeof e.name === 'string' && e.qty > 0 && e.mult > 0 && Array.isArray(e.n) && e.n.length === N &&
-    e.n.every((v) => v === null || (typeof v === 'number' && Number.isFinite(v)));
-  const bad = d.entries.filter((e) => !ok(e)).length;
-  if (bad) throw new Error(`${bad} of ${d.entries.length} foods in this backup are damaged, so nothing was restored.`);
-  return d;
+/* ---------- the log file (kept in Files) ----------
+   One JSON file holds everything. Foods repeat day after day, so each is stored once and entries point to it. */
+const FOOD_KEYS = ['src', 'name', 'brand', 'cat', 'n', 'portions', 'barcode'];
+export function packLog({ entries, foods, meals, kv, gone }, saved = Date.now()) {
+  const table = [], index = new Map();
+  const rows = [...entries].sort(byTime).map((e) => {
+    const f = Object.fromEntries(FOOD_KEYS.map((k) => [k, e[k] ?? ''])), key = JSON.stringify(f);
+    if (!index.has(key)) { index.set(key, table.length); table.push(f); }
+    const { id, day, min, group, qty, unit, mult, seq, mod } = e; return { id, day, time: time24(min), group, food: index.get(key), qty, unit, mult, seq, mod };
+  });
+  return JSON.stringify({ app: 'food-log', version: 2, saved: new Date(saved).toISOString(), nutrients: NUTRIENTS.map((x) => x.key), foods: table, entries: rows, myFoods: foods, meals, settings: kv, gone });
 }
-export { NUTRIENTS, N, IDX };
+/** Reads a log file completely or not at all. */
+export function unpackLog(text) {
+  let d; try { d = JSON.parse(text); } catch { throw new Error('That file isn\u2019t a food log.'); }
+  if (d?.app !== 'food-log' || d.version !== 2 || !Array.isArray(d.entries) || !Array.isArray(d.foods) || !Array.isArray(d.nutrients)) throw new Error('That file isn\u2019t a food log.');
+  const at = NUTRIENTS.map((x) => d.nutrients.indexOf(x.key)), n = (a) => at.map((i) => (i < 0 ? null : a?.[i] ?? null)); // by name, so old files keep working
+  const okN = (a) => a.every((v) => v === null || (typeof v === 'number' && Number.isFinite(v)));
+  const table = d.foods.map((f) => ({ ...f, n: n(f.n) }));
+  const entries = d.entries.map((e) => { const f = table[e.food], min = parseTime(e.time); return { ...f, id: e.id, day: e.day, min, group: e.group ?? null, qty: e.qty, unit: e.unit, mult: e.mult, seq: e.seq, mod: e.mod ?? 0 }; });
+  const good = (e) => typeof e.id === 'string' && isDay(e.day) && Number.isInteger(e.min) && typeof e.name === 'string' && e.qty > 0 && e.mult > 0 && Array.isArray(e.n) && okN(e.n);
+  const bad = entries.filter((e) => !good(e)).length;
+  if (bad) throw new Error(`${bad} of ${entries.length} foods in that file are damaged, so nothing was changed.`);
+  const fix = (f) => ({ ...f, n: n(f.n) });
+  return { entries, foods: (d.myFoods ?? []).filter((f) => f?.id && Array.isArray(f.n)).map(fix), meals: (d.meals ?? []).filter((m) => m?.id && Array.isArray(m.items)).map((m) => ({ ...m, items: m.items.map(fix) })), kv: d.settings ?? {}, gone: d.gone ?? {} };
+}
+/** Combines two copies of the log: the newest version of each item wins, and a deletion beats anything older than it. */
+export function mergeLogs(a, b) {
+  const gone = { ...a.gone }; for (const [id, t] of Object.entries(b.gone)) gone[id] = Math.max(gone[id] ?? 0, t);
+  const pick = (x, y) => { const m = new Map(x.map((e) => [e.id, e])); for (const e of y) { const o = m.get(e.id); if (!o || (e.mod ?? 0) > (o.mod ?? 0)) m.set(e.id, e); } return [...m.values()].filter((e) => !(gone[e.id] >= (e.mod ?? 0))); };
+  const out = { entries: pick(a.entries, b.entries), foods: pick(a.foods, b.foods), meals: pick(a.meals, b.meals), gone };
+  for (const list of [out.entries, out.foods, out.meals]) for (const e of list) delete gone[e.id];
+  out.kv = { ...b.kv, ...a.kv, done: { ...b.kv.done, ...a.kv.done }, favs: { ...b.kv.favs, ...a.kv.favs } };
+  return out;
+}
+export { NUTRIENTS, N, NV, IDX, columnOf, padded };
